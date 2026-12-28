@@ -91,7 +91,7 @@ the tests that cover what you changed, once each when the change is ready:
 | The setup hotspot, or Wi-Fi joins (`hotspot.rs`, `wifi.rs`) | `just vm-hotspot-test` |
 | `flake.nix`, `nix/`, or a script or recipe that the Nix builds run | `nix build` of the parts it builds, and the release workflow by hand (`workflow_dispatch`) for `release.yml` |
 
-- CI builds the flake's checks and packages on nixbuild.net: `just check`,
+- CI builds the flake's checks and packages on drvthru (ADR 0052): `just check`,
   `just kernel-config`, `just web-check`, `just updates-test`,
   `just bootimg-roundtrip` and every part but the root. Nothing else runs in
   CI. Run the rest yourself and say which ones you ran.

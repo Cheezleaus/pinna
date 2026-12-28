@@ -1,10 +1,10 @@
 name: ci
 
-# Builds the flake's checks and packages on nixbuild.net (ADR 0040): `just
-# check`, the kernel configuration, the dashboard checks, the boot image round
-# trip, and every part of a release but the root. One job per check or
-# package; what nixbuild.net already built comes from its cache. Pull
-# requests from forks get no token and build nothing.
+# Builds the flake's checks and packages on drvthru (ADR 0052): `just check`,
+# the kernel configuration, the dashboard checks, the boot image round trip,
+# and every part of a release but the root. The runner only evaluates. Each
+# check and package gets a commit status; what was built before comes from
+# drvthru's cache. Pull requests from forks get no identity and build nothing.
 on:
   push:
     branches: [main]
@@ -21,9 +21,24 @@ concurrency:
 jobs:
   nix:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    uses: nixbuild/nixbuild-action/.github/workflows/ci-workflow.yml@v27
-    with:
-      # release-parts only links packages that are built on their own.
-      filter_builds: '.top_attr == "checks" or (.top_attr == "packages" and .attr != "release-parts")'
-    secrets:
-      nixbuild_token: ${{ secrets.NIXBUILD_TOKEN }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write # the job shows drvthru the identity GitHub gives it
+      statuses: write
+    env:
+      DRVTHRU_CI: https://drvthru.iodev.org/ci/stable.tar.gz
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: cachix/install-nix-action@v32
+
+      - name: Connect to drvthru
+        run: nix run "$DRVTHRU_CI" -- https://drvthru.iodev.org pinna
+
+      - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: scripts/ci-build.sh
