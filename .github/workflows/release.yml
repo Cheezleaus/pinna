@@ -21,8 +21,10 @@ jobs:
     environment: ${{ github.event_name == 'push' && 'release' || 'dry-run' }}
     permissions:
       contents: write
+      id-token: write # the job shows drvthru the identity GitHub gives it
     env:
       PINNA_RELEASE: "1"
+      DRVTHRU_CI: https://drvthru.iodev.org/ci/stable.tar.gz
     steps:
       - uses: actions/checkout@v7
 
@@ -50,21 +52,13 @@ jobs:
             exit 1
           }
 
-      # Single-user Nix, as nixbuild's own workflow installs it: a multi-user
-      # daemon runs as root and can't use the SSH config that nixbuild-action
-      # writes for the runner's user ("failed to start SSH connection to
-      # 'nixbuild'", dry run on 2026-12-02).
-      - uses: nixbuild/nix-quick-install-action@v35
-        with:
-          nix_conf: |
-            experimental-features = nix-command flakes
+      - uses: cachix/install-nix-action@v32
 
-      # Nix builds on nixbuild.net, and substitutes what it built before
-      # (ADR 0040): above all the armv7l cross GCC, which cache.nixos.org
-      # doesn't have, and the kernel.
-      - uses: nixbuild/nixbuild-action@v27
-        with:
-          nixbuild_token: ${{ secrets.NIXBUILD_TOKEN }}
+      # The parts are built on drvthru, which keeps what it built before (ADR
+      # 0052): above all the cross GCCs, which cache.nixos.org doesn't have,
+      # and the kernels.
+      - name: Connect to drvthru
+        run: nix run "$DRVTHRU_CI" -- https://drvthru.iodev.org pinna
 
       # Semantic versions only (ADR 0022): v<major>.<minor>.<patch>, or a beta
       # v<major>.<minor>.<patch>-beta.<n>, which becomes a prerelease.
@@ -98,6 +92,50 @@ jobs:
             echo "PINNA_NOTES_URL=https://github.com/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME"
           } >> "$GITHUB_ENV"
 
+      # pinna-image from a pure build: which key it compiles in doesn't
+      # matter for making one.
+      - name: Throwaway key (dry run)
+        if: github.event_name != 'push'
+        run: |
+          image=$(nix run "$DRVTHRU_CI#build" -- --no-link .#rust-x86)
+          PINNA_IMAGE=$image/bin/pinna-image nix develop .#release -c just keygen
+
+      # Every part but the root, from the flake (ADR 0040), built on drvthru,
+      # copied here and put where the scripts and `just release` expect them.
+      # --impure: the version, and a dry run's throwaway key, come from the
+      # environment. The parts' pinna-image seals the root and writes the
+      # manifest; a release's must compile in keys/release.pub (ADR 0015).
+      - name: Parts
+        run: |
+          pub=keys/release.pub
+          [ ! -e secrets/release.pub ] || { pub=secrets/release.pub; export PINNA_RELEASE_PUB=$PWD/$pub; }
+          mkdir -p build
+          nix run "$DRVTHRU_CI#build" -- --impure --print-build-logs .#release-parts -o build/parts
+          compiled=$(build/parts/pinna-image key | head -n1)
+          [ "$compiled" = "$(tr -d '[:space:]' < "$pub")" ] || { echo "the build does not compile in $pub" >&2; exit 1; }
+          echo "PINNA_IMAGE=$PWD/build/parts/pinna-image" >> "$GITHUB_ENV"
+          mkdir -p build/rootfs-extra build/debs target/armv7-unknown-linux-musleabihf/release
+          cp -r build/parts/rootfs-extra/. build/rootfs-extra/
+          chmod -R u+w build/rootfs-extra
+          install -m0644 -t build/debs build/parts/debs/*.deb
+          install -m0644 -t build build/parts/pinna-boot.img build/parts/pinna-boot-mt8519.itb
+          install -m0755 build/parts/pinna-bootctl target/armv7-unknown-linux-musleabihf/release/pinna-bootctl
+
+      # What a build needs goes from this Nix store to drvthru. The public
+      # key has to be in it, or the search proves nothing.
+      - name: The private key is not in the Nix store (dry run)
+        if: github.event_name != 'push'
+        run: |
+          in_store() {
+            local status=0
+            sudo grep -rqF -f "$1" /nix/store || status=$?
+            [ "$status" -le 1 ] || { echo "could not search the Nix store for $1" >&2; exit 1; }
+            return "$status"
+          }
+          in_store secrets/release.pub || { echo "the public key is not in the Nix store, so this check is broken" >&2; exit 1; }
+          ! in_store secrets/release.key || { echo "the private key is in the Nix store" >&2; exit 1; }
+
+      # Only now, when everything on drvthru is done (ADR 0052).
       - name: Signing key
         if: github.event_name == 'push'
         env:
@@ -108,33 +146,6 @@ jobs:
           umask 077
           mkdir -p secrets
           printf '%s\n' "$KEY" > secrets/release.key
-
-      # pinna-image from a pure build: which key it compiles in doesn't
-      # matter for making one.
-      - name: Throwaway key (dry run)
-        if: github.event_name != 'push'
-        run: |
-          PINNA_IMAGE=$(nix build --no-link --print-out-paths .#rust-x86)/bin/pinna-image nix develop .#release -c just keygen
-
-      # Every part but the root, from the flake (ADR 0040), put where the
-      # scripts and `just release` expect them. --impure: the version, and a
-      # dry run's throwaway key, come from the environment. The parts'
-      # pinna-image seals the root and writes the manifest; a release's must
-      # compile in keys/release.pub (ADR 0015).
-      - name: Parts
-        run: |
-          pub=keys/release.pub
-          [ ! -e secrets/release.pub ] || { pub=secrets/release.pub; export PINNA_RELEASE_PUB=$PWD/$pub; }
-          nix build --impure --print-build-logs .#release-parts -o build/parts
-          compiled=$(build/parts/pinna-image key | head -n1)
-          [ "$compiled" = "$(tr -d '[:space:]' < "$pub")" ] || { echo "the build does not compile in $pub" >&2; exit 1; }
-          echo "PINNA_IMAGE=$PWD/build/parts/pinna-image" >> "$GITHUB_ENV"
-          mkdir -p build/rootfs-extra build/debs target/armv7-unknown-linux-musleabihf/release
-          cp -r build/parts/rootfs-extra/. build/rootfs-extra/
-          chmod -R u+w build/rootfs-extra
-          install -m0644 -t build/debs build/parts/debs/*.deb
-          install -m0644 -t build build/parts/pinna-boot.img build/parts/pinna-boot-mt8519.itb
-          install -m0755 build/parts/pinna-bootctl target/armv7-unknown-linux-musleabihf/release/pinna-bootctl
 
       - name: Root
         run: nix develop .#release -c scripts/build-root.sh
