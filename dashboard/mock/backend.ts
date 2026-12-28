@@ -262,7 +262,7 @@ function status(): Status {
     },
     timers: [],
     audioBackend: "echodot",
-    ledBackend: "is31",
+    ledBackend: "is31fl3236",
     settings,
     audioOutput: { aux: settings.audioOutput === AudioOutput.AUX, cable: false },
     model: "echo-dot-2",

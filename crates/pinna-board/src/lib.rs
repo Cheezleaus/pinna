@@ -11,6 +11,7 @@
 use std::path::Path;
 
 pub mod detect;
+pub mod ring;
 
 pub use detect::{
     DT_COMPATIBLE, DT_IDME_DIR, IDME_DIR, detect, detect_in, device_type_id, storage,
@@ -300,18 +301,18 @@ pub enum RingDriver {
     /// `boot_animation` attributes (kernel patch 0011), found under
     /// `/sys/bus/i2c/devices`.
     Is31fl3236Frame,
-    /// ISSI IS31FL3246 behind Amazon's RGB LED class (kernel patch 0208):
-    /// one class device per LED, `/sys/class/leds/is31fl3246:ledmod_<n>`,
-    /// whose `color` takes `R G B`.
-    Is31fl3246Class,
+    /// Amazon's RGB LED class, whichever chip is behind it (see [`ring`]):
+    /// the Echo Dot (5th gen)'s ISSI IS31FL3246, TI LP5036 or Awinic
+    /// AW21036, by board revision.
+    LedClass,
 }
 
 impl RingDriver {
-    /// The driver as a log line names it.
-    pub const fn name(self) -> &'static str {
+    /// The kernel interface as a log line names it, after the chip.
+    pub const fn interface(self) -> &'static str {
         match self {
-            RingDriver::Is31fl3236Frame => "IS31FL3236 via sysfs",
-            RingDriver::Is31fl3246Class => "IS31FL3246 via the LED class",
+            RingDriver::Is31fl3236Frame => "sysfs",
+            RingDriver::LedClass => "the LED class",
         }
     }
 }
@@ -844,7 +845,7 @@ pub static ECHO_DOT_5: Board = Board {
         root: 131_088_384,
     },
     ring: Ring {
-        driver: RingDriver::Is31fl3246Class,
+        driver: RingDriver::LedClass,
         leds: 12,
         // `ledmod_0` is at the back, over the power socket, and the numbers
         // run clockwise seen from above (TECHO5, one C2N6L4, 2026-11-21), so

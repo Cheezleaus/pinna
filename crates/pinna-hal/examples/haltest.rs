@@ -38,13 +38,13 @@ async fn main() {
     let real = if force_mock {
         None
     } else {
-        pinna_hal::led::open(board, 100).ok()
+        pinna_hal::led::open(board, 100).ok().map(|r| r.ring)
     };
     let mock = real.is_none();
     let ring: Box<dyn LedRing> = match real {
         Some(r) => r,
         None => {
-            println!("no IS31FL3236 found; using mock LEDs/buttons");
+            println!("no LED ring found; using mock LEDs/buttons");
             Box::new(MockLeds::new())
         }
     };

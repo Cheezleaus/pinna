@@ -101,7 +101,8 @@ pub struct Esphome {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Leds {
-    /// auto | is31 | mock | none
+    /// auto | is31 | mock | none. `is31` is `auto` that fails without a ring,
+    /// whichever chip drives it; the name is from the first supported Echos.
     pub backend: String,
     /// Overall ring brightness 0..=255.
     pub brightness: u8,

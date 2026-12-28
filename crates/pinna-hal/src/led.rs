@@ -1,10 +1,11 @@
 //! LED ring driven through the kernel driver's sysfs files: the IS31FL3236's
-//! `frame` attribute, or the IS31FL3246's LED class devices.
+//! `frame` attribute, or the LED class devices of the Echo Dot (5th gen)'s ring.
 //!
 //! Never talk to `/dev/i2c`: the kernel driver owns the chip. The IS31FL3236's
 //! output shaping (gamma, per-channel weights, frame power budget) is a port
 //! of LibreEcho's `led_output.c`.
 
+use crate::board::ring::{SYSFS_LEDS_DIR, class_led, find_class_chip};
 use crate::{Error, Result};
 use std::fs;
 use std::io::Write;
@@ -58,8 +59,15 @@ impl<T: LedRing + ?Sized> LedRing for Box<T> {
     }
 }
 
+/// A ring that [`open`] found.
+pub struct OpenRing {
+    pub ring: Box<dyn LedRing>,
+    /// The LED controller, as the kernel names it, for example `lp5036`.
+    pub chip: String,
+}
+
 /// Open the ring of `board` with its driver, at `brightness` (0..=100).
-pub fn open(board: &crate::board::Board, brightness: u8) -> Result<Box<dyn LedRing>> {
+pub fn open(board: &crate::board::Board, brightness: u8) -> Result<OpenRing> {
     match board.ring.driver {
         crate::board::RingDriver::Is31fl3236Frame => {
             let mut ring = Is31Sysfs::discover_in(
@@ -67,12 +75,18 @@ pub fn open(board: &crate::board::Board, brightness: u8) -> Result<Box<dyn LedRi
                 board.privacy.mute_lamp.map(Path::new),
             )?;
             ring.set_brightness(brightness);
-            Ok(Box::new(ring))
+            Ok(OpenRing {
+                ring: Box::new(ring),
+                chip: "is31fl3236".into(),
+            })
         }
-        crate::board::RingDriver::Is31fl3246Class => {
-            let mut ring = Is31ClassRing::discover_in(Path::new(SYSFS_LEDS_DIR), &board.ring)?;
+        crate::board::RingDriver::LedClass => {
+            let mut ring = ClassRing::discover_in(Path::new(SYSFS_LEDS_DIR), &board.ring)?;
             ring.set_brightness(brightness);
-            Ok(Box::new(ring))
+            Ok(OpenRing {
+                chip: ring.chip.clone(),
+                ring: Box::new(ring),
+            })
         }
     }
 }
@@ -235,7 +249,6 @@ impl OutputShaper {
 // Real hardware
 
 const SYSFS_I2C_DIR: &str = "/sys/bus/i2c/devices";
-const SYSFS_LEDS_DIR: &str = "/sys/class/leds";
 
 /// IS31FL3236 ring via the kernel driver's `frame` attribute.
 pub struct Is31Sysfs {
@@ -313,17 +326,19 @@ impl LedRing for Is31Sysfs {
     }
 }
 
-/// IS31FL3246 ring: one LED class device per LED, whose `color` takes
-/// `R G B`.
-pub struct Is31ClassRing {
+/// Ring behind Amazon's RGB LED class ([`crate::board::ring`]): one class
+/// device per LED, whose `color` takes `R G B`.
+pub struct ClassRing {
+    chip: String,
     colors: [PathBuf; RING_PIXELS],
     /// Added to a logical pixel to get its LED: turns Pinna's front centre
     /// onto the board's.
     offset: usize,
     // Gamma and the brightness cap only. The IS31FL3236's channel weights and
     // power budget are LibreEcho's for the MT8163 ring; nothing is measured
-    // for this one. The chip's PWM is linear (TECHO5, one C2N6L4, 2026-11-21),
-    // which is what the gamma is for.
+    // for this one. The IS31FL3246's PWM is linear (TECHO5, one C2N6L4,
+    // 2026-11-21), which is what the gamma is for. The LP5036 and the AW21036
+    // get the same gamma; nothing is measured on them.
     shaper: OutputShaper,
     brightness: u8,
     /// The last frame written completely, by LED. Each `color` write is an
@@ -331,17 +346,16 @@ pub struct Is31ClassRing {
     last: Option<Frame>,
 }
 
-impl Is31ClassRing {
-    /// Find the 12 `is31fl3246:ledmod_<n>` devices in `dir`
-    /// (`/sys/class/leds`) and take the ring over: the chip scales the
-    /// colours by `brightness`, which reads 0 until it is written (TECHO5,
-    /// one C2N6L4, 2026-11-21).
+impl ClassRing {
+    /// Find the 12 `<chip>:ledmod_<n>` devices in `dir` (`/sys/class/leds`)
+    /// and take the ring over: the chip scales the colours by `brightness`,
+    /// which on the IS31FL3246 reads 0 until it is written (TECHO5, one
+    /// C2N6L4, 2026-11-21).
     pub fn discover_in(dir: &Path, ring: &crate::board::Ring) -> Result<Self> {
-        let device = |n: usize| dir.join(format!("is31fl3246:ledmod_{n}"));
+        let chip = find_class_chip(dir)
+            .ok_or(Error::NotFound("12 LED class devices <chip>:ledmod_<n>"))?;
+        let device = |n: usize| class_led(dir, &chip, n);
         let colors: [PathBuf; RING_PIXELS] = std::array::from_fn(|n| device(n).join("color"));
-        if colors.iter().any(|c| !c.is_file()) {
-            return Err(Error::NotFound("IS31FL3246 LED class devices"));
-        }
         for n in 0..RING_PIXELS {
             let max = fs::read_to_string(device(n).join("max_brightness"))
                 .ok()
@@ -349,8 +363,9 @@ impl Is31ClassRing {
                 .unwrap_or(255);
             fs::write(device(n).join("brightness"), format!("{max}\n"))?;
         }
-        tracing::info!(path = %dir.display(), "using IS31FL3246 LED class backend");
-        Ok(Is31ClassRing {
+        tracing::info!(path = %dir.display(), "using {} LED class backend", chip.to_uppercase());
+        Ok(ClassRing {
+            chip,
             colors,
             offset: (ring.front_centre[0] + RING_PIXELS - FRONT_CENTRE[0]) % RING_PIXELS,
             shaper: OutputShaper::gamma_only(),
@@ -365,7 +380,7 @@ impl Is31ClassRing {
     }
 }
 
-impl LedRing for Is31ClassRing {
+impl LedRing for ClassRing {
     fn set(&mut self, frame: &Frame) -> Result<()> {
         let (out, _) = self.shaper.process(frame, self.brightness);
         let mut leds = [Rgb::OFF; RING_PIXELS];
@@ -683,8 +698,7 @@ mod tests {
         for m in crate::board::Model::ALL {
             let ring = m.board().ring;
             match ring.driver {
-                crate::board::RingDriver::Is31fl3236Frame
-                | crate::board::RingDriver::Is31fl3246Class => {
+                crate::board::RingDriver::Is31fl3236Frame | crate::board::RingDriver::LedClass => {
                     assert_eq!(ring.leds, RING_PIXELS, "{m:?}");
                 }
             }
@@ -701,7 +715,7 @@ mod tests {
                     assert_eq!(ring.front_centre, FRONT_CENTRE, "{m:?}");
                 }
                 // The driver turns the frame onto the board's front centre.
-                crate::board::RingDriver::Is31fl3246Class => {
+                crate::board::RingDriver::LedClass => {
                     let offset =
                         (ring.front_centre[0] + RING_PIXELS - FRONT_CENTRE[0]) % RING_PIXELS;
                     assert_eq!(
@@ -718,12 +732,12 @@ mod tests {
         }
     }
 
-    fn class_dir(name: &str) -> PathBuf {
+    fn class_dir(name: &str, chip: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("pinna-led-class-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         for n in 0..RING_PIXELS {
-            let dev = dir.join(format!("is31fl3246:ledmod_{n}"));
+            let dev = class_led(&dir, chip, n);
             fs::create_dir_all(&dev).unwrap();
             fs::write(dev.join("color"), "0 0 0\n").unwrap();
             fs::write(dev.join("brightness"), "0\n").unwrap();
@@ -737,11 +751,27 @@ mod tests {
     }
 
     #[test]
+    fn class_ring_is_found_on_every_chip() {
+        for chip in ["is31fl3246", "lp5036", "aw21036"] {
+            let dir = class_dir("chip", chip);
+            let mut ring = ClassRing::discover_in(&dir, &crate::board::ECHO_DOT_5.ring).unwrap();
+            assert_eq!(ring.chip, chip);
+            ring.set(&[Rgb::new(255, 0, 0); RING_PIXELS]).unwrap();
+            for n in 0..RING_PIXELS {
+                let led = class_led(&dir, chip, n);
+                assert_eq!(fs::read_to_string(led.join("color")).unwrap(), "255 0 0\n");
+                assert_eq!(fs::read_to_string(led.join("brightness")).unwrap(), "200\n");
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
     fn class_ring_needs_all_twelve_colors() {
-        let dir = class_dir("missing");
+        let dir = class_dir("missing", "is31fl3246");
         fs::remove_file(dir.join("is31fl3246:ledmod_11/color")).unwrap();
         assert!(matches!(
-            Is31ClassRing::discover_in(&dir, &crate::board::ECHO_DOT_5.ring),
+            ClassRing::discover_in(&dir, &crate::board::ECHO_DOT_5.ring),
             Err(Error::NotFound(_))
         ));
         fs::remove_dir_all(&dir).unwrap();
@@ -749,9 +779,9 @@ mod tests {
 
     #[test]
     fn class_ring_takes_over_with_max_brightness() {
-        let dir = class_dir("claim");
+        let dir = class_dir("claim", "is31fl3246");
         fs::remove_file(dir.join("is31fl3246:ledmod_3/max_brightness")).unwrap();
-        Is31ClassRing::discover_in(&dir, &crate::board::ECHO_DOT_5.ring).unwrap();
+        ClassRing::discover_in(&dir, &crate::board::ECHO_DOT_5.ring).unwrap();
         for n in 0..RING_PIXELS {
             let b = fs::read_to_string(dir.join(format!("is31fl3246:ledmod_{n}/brightness")));
             assert_eq!(b.unwrap(), if n == 3 { "255\n" } else { "200\n" });
@@ -761,8 +791,8 @@ mod tests {
 
     #[test]
     fn class_ring_turns_the_frame_and_writes_only_changes() {
-        let dir = class_dir("write");
-        let mut ring = Is31ClassRing::discover_in(&dir, &crate::board::ECHO_DOT_5.ring).unwrap();
+        let dir = class_dir("write", "is31fl3246");
+        let mut ring = ClassRing::discover_in(&dir, &crate::board::ECHO_DOT_5.ring).unwrap();
         let mut frame = [Rgb::OFF; RING_PIXELS];
         frame[10] = Rgb::new(255, 0, 0);
         ring.set(&frame).unwrap();
@@ -789,8 +819,8 @@ mod tests {
 
     #[test]
     fn class_ring_writes_everything_again_after_a_failed_write() {
-        let dir = class_dir("retry");
-        let mut ring = Is31ClassRing::discover_in(&dir, &crate::board::ECHO_DOT_5.ring).unwrap();
+        let dir = class_dir("retry", "is31fl3246");
+        let mut ring = ClassRing::discover_in(&dir, &crate::board::ECHO_DOT_5.ring).unwrap();
         let frame = [Rgb::new(255, 255, 255); RING_PIXELS];
         let led9 = dir.join("is31fl3246:ledmod_9/color");
         fs::remove_file(&led9).unwrap();

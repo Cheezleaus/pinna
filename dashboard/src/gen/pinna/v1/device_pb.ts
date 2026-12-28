@@ -532,8 +532,9 @@ export type Status = Message<"pinna.v1.Status"> & {
   audioBackend: string;
 
   /**
-   * The LED backend in use: `is31`, `mock`, `virtual` (the virtual Echo Dot) or
-   * `none`.
+   * The LED backend in use: the chip that drives the ring (`is31fl3236`,
+   * `is31fl3246`, `lp5036` or `aw21036`), `mock`, `virtual` (the virtual Echo
+   * Dot) or `none`.
    *
    * @generated from field: string led_backend = 15;
    */

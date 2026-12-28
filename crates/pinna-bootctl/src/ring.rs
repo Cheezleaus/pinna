@@ -8,10 +8,10 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use pinna_board::ring::{SYSFS_LEDS_DIR, class_led, find_class_chip};
+
 /// Where the ring's I2C device shows up in sysfs.
 pub const SYSFS_I2C_DIR: &str = "/sys/bus/i2c/devices";
-/// Where the IS31FL3246's LED class devices show up.
-pub const SYSFS_LEDS_DIR: &str = "/sys/class/leds";
 
 const LEDS: usize = crate::stages::PIXELS;
 /// The first of the two LEDs at the front centre in a stage frame: frames are
@@ -24,10 +24,14 @@ const FRAME_FRONT_CENTRE: usize = 10;
 pub enum Ring {
     /// The IS31FL3236's `frame` attribute.
     Frame(PathBuf),
-    /// The IS31FL3246's 12 LED class devices in `dir`. `offset` is added to
-    /// a frame's LED number to get the device, to turn the frame's front
-    /// centre onto the board's.
-    Class { dir: PathBuf, offset: usize },
+    /// The 12 LED class devices of `chip` in `dir` ([`pinna_board::ring`]).
+    /// `offset` is added to a frame's LED number to get the device, to turn
+    /// the frame's front centre onto the board's.
+    Class {
+        dir: PathBuf,
+        chip: String,
+        offset: usize,
+    },
 }
 
 /// Find the ring and take it over from the kernel's boot animation, as
@@ -62,18 +66,12 @@ fn find_frame(dir: &Path) -> Option<Ring> {
     })
 }
 
-fn led_dir(dir: &Path, n: usize) -> PathBuf {
-    dir.join(format!("is31fl3246:ledmod_{n}"))
-}
-
 fn find_class(dir: &Path, offset: usize) -> Option<Ring> {
-    if (0..LEDS).any(|n| !led_dir(dir, n).join("color").is_file()) {
-        return None;
-    }
-    // The chip scales the colours by `brightness`, which reads 0 until it is
-    // written (TECHO5, one C2N6L4, 2026-11-21).
+    let chip = find_class_chip(dir)?;
+    // The chip scales the colours by `brightness`, which on the IS31FL3246
+    // reads 0 until it is written (TECHO5, one C2N6L4, 2026-11-21).
     for n in 0..LEDS {
-        let d = led_dir(dir, n);
+        let d = class_led(dir, &chip, n);
         let max = fs::read_to_string(d.join("max_brightness"))
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -82,6 +80,7 @@ fn find_class(dir: &Path, offset: usize) -> Option<Ring> {
     }
     Some(Ring::Class {
         dir: dir.to_path_buf(),
+        chip,
         offset,
     })
 }
@@ -94,9 +93,9 @@ pub fn write(ring: &Ring, frame: &crate::stages::Frame) -> std::io::Result<()> {
             .write(true)
             .open(path)?
             .write_all(crate::stages::encode(frame).as_bytes()),
-        Ring::Class { dir, offset } => {
+        Ring::Class { dir, chip, offset } => {
             for (i, [r, g, b]) in frame.iter().enumerate() {
-                let color = led_dir(dir, (i + offset) % LEDS).join("color");
+                let color = class_led(dir, chip, (i + offset) % LEDS).join("color");
                 fs::write(color, format!("{r} {g} {b}\n"))?;
             }
             Ok(())
@@ -132,10 +131,12 @@ mod tests {
         );
     }
 
-    fn class_dir(root: &Path) -> PathBuf {
+    const CHIP: &str = "is31fl3246";
+
+    fn class_dir(root: &Path, chip: &str) -> PathBuf {
         let leds = root.join("leds");
         for n in 0..LEDS {
-            let d = led_dir(&leds, n);
+            let d = class_led(&leds, chip, n);
             fs::create_dir_all(&d).unwrap();
             fs::write(d.join("color"), "0 0 0\n").unwrap();
             fs::write(d.join("brightness"), "0\n").unwrap();
@@ -145,40 +146,55 @@ mod tests {
     }
 
     fn color(leds: &Path, n: usize) -> String {
-        fs::read_to_string(led_dir(leds, n).join("color")).unwrap()
+        fs::read_to_string(class_led(leds, CHIP, n).join("color")).unwrap()
     }
 
     #[test]
     fn finds_and_claims_the_class_ring() {
         let d = tempfile::tempdir().unwrap();
-        let leds = class_dir(d.path());
-        fs::remove_file(led_dir(&leds, 4).join("max_brightness")).unwrap();
+        let leds = class_dir(d.path(), CHIP);
+        fs::remove_file(class_led(&leds, CHIP, 4).join("max_brightness")).unwrap();
         assert_eq!(
             find_in(&d.path().join("no-i2c"), &leds, 8),
             Some(Ring::Class {
                 dir: leds.clone(),
+                chip: CHIP.into(),
                 offset: 8
             })
         );
         for n in 0..LEDS {
             let want = if n == 4 { "255\n" } else { "200\n" };
-            let b = fs::read_to_string(led_dir(&leds, n).join("brightness")).unwrap();
+            let b = fs::read_to_string(class_led(&leds, CHIP, n).join("brightness")).unwrap();
             assert_eq!(b, want, "{n}");
+        }
+    }
+
+    #[test]
+    fn the_class_ring_is_found_on_every_chip() {
+        for chip in ["is31fl3246", "lp5036", "aw21036"] {
+            let d = tempfile::tempdir().unwrap();
+            let leds = class_dir(d.path(), chip);
+            let ring = find_in(&d.path().join("no-i2c"), &leds, 0).unwrap();
+            write(&ring, &[[1, 2, 3]; LEDS]).unwrap();
+            for n in 0..LEDS {
+                let color = class_led(&leds, chip, n).join("color");
+                assert_eq!(fs::read_to_string(color).unwrap(), "1 2 3\n", "{chip} {n}");
+            }
         }
     }
 
     #[test]
     fn an_incomplete_class_ring_is_not_found() {
         let d = tempfile::tempdir().unwrap();
-        let leds = class_dir(d.path());
-        fs::remove_file(led_dir(&leds, 11).join("color")).unwrap();
+        let leds = class_dir(d.path(), CHIP);
+        fs::remove_file(class_led(&leds, CHIP, 11).join("color")).unwrap();
         assert_eq!(find_in(&d.path().join("no-i2c"), &leds, 0), None);
     }
 
     #[test]
     fn the_frame_ring_wins_over_the_class_ring() {
         let d = tempfile::tempdir().unwrap();
-        let leds = class_dir(d.path());
+        let leds = class_dir(d.path(), CHIP);
         let ring = d.path().join("0-003f");
         fs::create_dir_all(&ring).unwrap();
         fs::write(ring.join("frame"), "").unwrap();
@@ -198,7 +214,7 @@ mod tests {
     #[test]
     fn class_frame_written_in_decimal_and_turned() {
         let d = tempfile::tempdir().unwrap();
-        let leds = class_dir(d.path());
+        let leds = class_dir(d.path(), CHIP);
         let ring = find_class(&leds, 8).unwrap();
         let mut frame = [[0u8; 3]; LEDS];
         frame[10] = [0, 48, 255];

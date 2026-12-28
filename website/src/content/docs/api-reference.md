@@ -3225,7 +3225,7 @@ The state of the satellite.
 | `wake_word` | [`WakeWord`](#wakeword) | The wake word detector. |
 | `timers` | repeated [`Timer`](#timer) | The timers that the satellite runs. |
 | `audio_backend` | `string` | The audio backend in use: `echodot-pipewire` (the normal value on every supported Echo), `echodot`, `pipewire`, `wav` or `none`. |
-| `led_backend` | `string` | The LED backend in use: `is31`, `mock`, `virtual` (the virtual Echo Dot) or `none`. |
+| `led_backend` | `string` | The LED backend in use: the chip that drives the ring (`is31fl3236`, `is31fl3246`, `lp5036` or `aw21036`), `mock`, `virtual` (the virtual Echo Dot) or `none`. |
 | `alarm_ringing` | `bool` | The alarm of a finished timer rings. `StopConversation` stops it. |
 | `settings` | [`Settings`](#settings) | The settings. |
 | `model` | `string` | Which hardware this is, as a stable id for the dashboard's drawing: `echo-dot-2` for the Echo Dot (2nd gen), `echo-2` for the Echo (2nd gen), `echo-dot-5` for the Echo Dot (5th gen). It is empty when the hardware is unknown, such as in QEMU or on a PC. |

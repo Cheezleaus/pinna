@@ -287,14 +287,19 @@ fn audio_backend(spec: &str, card: &str) -> Option<Backend> {
     }
 }
 
-fn led_ring(cfg: &config::Leds, board: &Board) -> Result<Option<LedHandle>> {
+/// The ring and the name GetStatus reports for it: its chip, or `mock`.
+fn led_ring(cfg: &config::Leds, board: &Board) -> Result<Option<(LedHandle, String)>> {
     match cfg.backend.as_str() {
         "none" => Ok(None),
-        "mock" => Ok(Some(LedHandle::spawn(MockLeds::new()))),
+        "mock" => Ok(Some((LedHandle::spawn(MockLeds::new()), "mock".into()))),
         backend => match pinna_hal::led::open(board, cfg.brightness) {
-            Ok(ring) => {
-                tracing::info!("LED ring: {}", board.ring.driver.name());
-                Ok(Some(LedHandle::spawn(ring)))
+            Ok(pinna_hal::led::OpenRing { ring, chip }) => {
+                tracing::info!(
+                    "LED ring: {} via {}",
+                    chip.to_uppercase(),
+                    board.ring.driver.interface()
+                );
+                Ok(Some((LedHandle::spawn(ring), chip)))
             }
             Err(e) if backend == "is31" => Err(e).context("LED ring"),
             Err(e) => {
@@ -983,11 +988,10 @@ async fn main() -> Result<()> {
         None if !drivers => None,
         None => led_ring(&cfg.leds, hw)?,
     };
-    let led_backend = match (&ring, cfg.leds.backend.as_str()) {
-        (None, _) if virt.is_some() => "virtual",
-        (None, _) => "none",
-        (Some(_), "mock") => "mock",
-        (Some(_), _) => "is31",
+    let (ring, led_backend) = match ring {
+        Some((ring, name)) => (Some(ring), name),
+        None if virt.is_some() => (None, "virtual".into()),
+        None => (None, "none".into()),
     };
     // What the ring shows, for WatchRing.
     let (shown_tx, shown_rx) = watch::channel([Rgb::OFF; RING_PIXELS]);
@@ -1327,7 +1331,7 @@ async fn main() -> Result<()> {
             mac: dc_mac.clone(),
             time_zones: Arc::new(timezone::zones(Path::new(timezone::ZONEINFO))),
             audio_backend: audio_backend.into(),
-            led_backend: led_backend.into(),
+            led_backend,
             model: model.map_or("", Model::id).into(),
             virtual_device: virt.is_some(),
             last_boot,
