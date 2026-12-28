@@ -70,7 +70,20 @@ firebreak's restore puts Fire OS back into slot A from the backup its unlock
 makes with `--backup`: keep that backup. See
 [The way back](/docs/flash/#the-way-back).
 
-What works:
+Amazon fitted different parts in the C2N6L4 from one unit to the next, and the
+label doesn't say which ones yours has. Pinna supports these:
+
+| Part | Supported |
+| --- | --- |
+| Speaker amplifier | Maxim MAX98396 or Texas Instruments TAS2764 |
+| Ring controller | ISSI IS31FL3246 |
+| Microphone converter | Texas Instruments TLV320ADC5140 |
+
+Pinna detects the amplifier when it starts, so you don't need to set anything.
+With another ring controller the ring stays dark, and with another microphone
+converter the satellite doesn't hear you.
+
+With the parts above, this works:
 
 - Pinna boots from its own system.
 - The ring works, and Home Assistant controls it.

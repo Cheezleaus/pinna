@@ -127,13 +127,17 @@ python3 tests/kernel/test-mt8519-etdm-params.py
 python3 tests/kernel/test-mt8519-bt-wait.py
 python3 tests/kernel/test-mt8519-one-stream.py
 python3 tests/kernel/test-mt8519-amp-irq.py
+python3 tests/kernel/test-mt8519-amp-reset.py
+python3 tests/kernel/test-mt8519-tas2764.py
 ```
 
-They need `cc` and the patched source in `build/linux`. They compile the actual
+All but the last need `cc` and the patched source in `build/linux`. They compile the actual
 driver helpers with recording register, IRQ, GPIO and input interfaces. They
 also check device-tree references against the drivers that consume them. They
 check the ADSP_INFRA offset and acknowledgement failures, FIFO transfers and DMA
 selection, and device-tree IRQ lookup and errors. They do not access a satellite.
+`test-mt8519-tas2764.py` reads only the device trees that `just kernel-mt8519`
+builds.
 
 ## Log in to a device
 
