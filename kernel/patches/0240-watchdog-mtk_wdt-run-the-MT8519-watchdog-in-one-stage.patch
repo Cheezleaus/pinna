@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simon Elsbrock <simon@iodev.org>
+Date: Mon, 28 Dec 2026 21:00:00 +0100
+Subject: [PATCH] watchdog: mtk_wdt: run the MT8519 watchdog in one stage
+
+The MT8519's watchdog node has an interrupt, so mtk_wdt splits the timeout
+into two stages: an interrupt at half the timeout, the reset at the end. It
+programs WDT_LENGTH with half the timeout and expects WDT_MODE to have
+IRQ_EN and DUAL_EN set. mtk_wdt_start() sets those, but the core never calls
+it for a watchdog the bootloader left running: it only pings. The Echo Dot
+(5th gen)'s U-Boot starts the watchdog after clearing IRQ_EN and leaves
+DUAL_EN alone (drivers/watchdog/mtk_wdt.c in Amazon's
+Echo_Dot_5th_Gen_src-6.5.7.1-20251027).
+
+A C2N6L4 read back that mix: with a 20 s timeout, WDT_MODE 0x55 (EN,
+EXRST_EN, AUTO_START, DUAL_EN, no IRQ_EN) and WDT_LENGTH 0x5000, 10 s. It
+reset spontaneously, with WDT_STATUS 0x80000000 and no panic (Cheezleaus,
+Pinna discussion #26). systemd pings after half the timeout, 10 s as well,
+so a ping that is a little late loses.
+
+Give this SoC one stage of the full timeout: don't take the interrupt, and
+clear the two mode bits when the watchdog already runs. Leaving the
+interrupt out of the device tree would restore the length but not the mode.
+Nothing here uses the interrupt: no pretimeout governor is configured, and
+Amazon's 5.4 driver never requests it and programs the full timeout.
+
+---
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -136,11 +136,13 @@
+ 	bool disable_wdt_extrst;
+ 	bool reset_by_toprgu;
+ 	bool has_swsysrst_en;
++	bool single_stage;
+ };
+ 
+ struct mtk_wdt_data {
+ 	int toprgu_sw_rst_num;
+ 	bool has_swsysrst_en;
++	bool single_stage;	/* never use the pretimeout interrupt */
+ };
+ 
+ static const struct mtk_wdt_data mt2712_data = {
+@@ -186,6 +188,7 @@
+ 
+ static const struct mtk_wdt_data mt8519_data = {
+ 	.toprgu_sw_rst_num = MT8519_TOPRGU_SW_RST_NUM,
++	.single_stage = true,
+ };
+ 
+ /**
+@@ -358,6 +361,18 @@
+ 	if (readl(wdt_base + WDT_MODE) & WDT_MODE_EN) {
+ 		set_bit(WDOG_HW_RUNNING, &wdt_dev->status);
+ 		mtk_wdt_set_timeout(wdt_dev, wdt_dev->timeout);
++
++		/*
++		 * The core only pings a watchdog that already runs, it never
++		 * calls .start, so the bootloader's mode would stay. The Echo
++		 * Dot (5th gen)'s U-Boot leaves DUAL_EN set without IRQ_EN.
++		 */
++		if (mtk_wdt->single_stage) {
++			u32 reg = readl(wdt_base + WDT_MODE);
++
++			reg &= ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
++			iowrite32(reg | WDT_MODE_KEY, wdt_base + WDT_MODE);
++		}
+ 	}
+ }
+ 
+@@ -475,7 +490,10 @@
+ 	if (IS_ERR(mtk_wdt->wdt_base))
+ 		return PTR_ERR(mtk_wdt->wdt_base);
+ 
+-	irq = platform_get_irq_optional(pdev, 0);
++	wdt_data = of_device_get_match_data(dev);
++	mtk_wdt->single_stage = wdt_data && wdt_data->single_stage;
++
++	irq = mtk_wdt->single_stage ? 0 : platform_get_irq_optional(pdev, 0);
+ 	if (irq > 0) {
+ 		err = devm_request_irq(&pdev->dev, irq, mtk_wdt_isr, 0, "wdt_bark",
+ 				       &mtk_wdt->wdt_dev);
+@@ -513,7 +531,6 @@
+ 	dev_info(dev, "Watchdog enabled (timeout=%d sec, nowayout=%d)\n",
+ 		 mtk_wdt->wdt_dev.timeout, nowayout);
+ 
+-	wdt_data = of_device_get_match_data(dev);
+ 	if (wdt_data) {
+ 		err = toprgu_register_reset_controller(pdev,
+ 						       wdt_data->toprgu_sw_rst_num);
