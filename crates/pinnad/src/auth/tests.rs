@@ -466,10 +466,16 @@ async fn without_a_session_the_security_state_says_only_what_signing_in_needs() 
     rig.auth.note_metrics_read();
     rig.with_password().await;
     rig.auth.create_token(TokenKind::Agent).await.unwrap();
+    // The tenth failure in a row makes the wait a minute, which outlasts this
+    // test on a busy machine; the one second before that may not.
+    for _ in 0..9 {
+        let mut limiter = rig.auth.limiter.lock().unwrap();
+        limiter.failed(WHO, SystemTime::now());
+    }
     let _ = rig.auth.login(WHO, "wrong".into()).await;
     rig.auth.open_home_assistant_window().unwrap();
     let full = rig.auth.security(true);
-    assert!(full.failures_since_login == 1 && !full.agent_token_last4.is_empty());
+    assert!(full.failures_since_login == 10 && !full.agent_token_last4.is_empty());
     assert!(!full.mcp_clients.is_empty() && full.home_assistant_window_left_s > 0);
 
     let s = rig.auth.security(false);
