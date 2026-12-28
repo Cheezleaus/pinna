@@ -11,13 +11,22 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::{Board, ECHO_DOT_2, Model, StorageKind};
+use crate::{Board, Codec, ECHO_DOT_2, Model, StorageKind};
 
 /// Amazon's idme driver, on Amazon's kernels.
 pub const IDME_DIR: &str = "/proc/idme";
 /// The idme record LK copies into the device tree, on Pinna's 6.12.
 pub const DT_IDME_DIR: &str = "/sys/firmware/devicetree/base/idme";
 pub const DT_COMPATIBLE: &str = "/sys/firmware/devicetree/base/compatible";
+/// The device tree the bootloader handed over.
+pub const DT_BASE: &str = "/sys/firmware/devicetree/base";
+
+/// The Echo Dot (5th gen)'s two amplifiers in its device tree (kernel patch
+/// 0204), relative to its root. Both nodes are disabled there; U-Boot finds
+/// the fitted part and sets its `status` to `okay` on every normal boot
+/// (ADR 0035).
+const MT8519_MAX98396: &str = "soc/i2c@11007000/max98396@38";
+const MT8519_TAS2764: &str = "soc/i2c@11007000/tas2764@3e";
 
 /// The board this runs on; `None` on hardware Pinna doesn't know: a virtual
 /// machine, a computer, an unknown idme id. Read once per process: what the
@@ -40,6 +49,22 @@ pub fn detect_in(idme: &Path, dt_idme: &Path, compatible: &Path) -> Option<&'sta
             .map(Model::board)
             .find(|b| id.eq_ignore_ascii_case(b.device_type_id)),
         None => ECHO_DOT_2.soc_in(compatible).then_some(&ECHO_DOT_2),
+    }
+}
+
+/// The codec of `board` as the unit with the device tree at `dt` carries it.
+/// Only the Echo Dot (5th gen) comes with one of two amplifiers. Where the
+/// tree doesn't name exactly one as fitted, the board's own codec stands.
+pub fn codec_in(board: &Board, dt: &Path) -> Codec {
+    let fitted = |node: &str| {
+        std::fs::read(dt.join(node).join("status"))
+            .is_ok_and(|s| matches!(s.strip_suffix(b"\0").unwrap_or(&s), b"okay" | b"ok"))
+    };
+    match board.audio.codec {
+        Codec::Mt8519Max98396 if fitted(MT8519_TAS2764) && !fitted(MT8519_MAX98396) => {
+            Codec::Mt8519Tas2764
+        }
+        codec => codec,
     }
 }
 
@@ -88,7 +113,7 @@ pub fn compatible_has(path: &Path, entry: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ECHO_2;
+    use crate::{ECHO_2, ECHO_DOT_5};
     use std::fs;
 
     fn model(b: Option<&'static Board>) -> Option<Model> {
@@ -179,6 +204,33 @@ mod tests {
         assert_eq!(b.model, Model::EchoDot5);
         assert!(b.soc_in(&compatible));
         assert_eq!(storage_in(Some(b), &compatible), StorageKind::Ubi);
+    }
+
+    #[test]
+    fn the_fitted_amplifier_decides_the_codec() {
+        let d = tempfile::tempdir().unwrap();
+        let dt = d.path();
+        let status = |node: &str, s: &str| {
+            fs::create_dir_all(dt.join(node)).unwrap();
+            fs::write(dt.join(node).join("status"), s).unwrap();
+        };
+        // No such nodes, or neither fitted (a `-recovery` start, where U-Boot
+        // leaves the tree alone).
+        assert_eq!(codec_in(&ECHO_DOT_5, dt), Codec::Mt8519Max98396);
+        status(MT8519_MAX98396, "disabled\0");
+        status(MT8519_TAS2764, "disabled\0");
+        assert_eq!(codec_in(&ECHO_DOT_5, dt), Codec::Mt8519Max98396);
+
+        status(MT8519_MAX98396, "okay\0");
+        assert_eq!(codec_in(&ECHO_DOT_5, dt), Codec::Mt8519Max98396);
+        // Both can't be fitted: they share a reset line.
+        status(MT8519_TAS2764, "okay\0");
+        assert_eq!(codec_in(&ECHO_DOT_5, dt), Codec::Mt8519Max98396);
+
+        status(MT8519_MAX98396, "disabled\0");
+        assert_eq!(codec_in(&ECHO_DOT_5, dt), Codec::Mt8519Tas2764);
+        // The other boards have one codec, whatever the tree says.
+        assert_eq!(codec_in(&ECHO_DOT_2, dt), Codec::Mt8163Aic);
     }
 
     #[test]

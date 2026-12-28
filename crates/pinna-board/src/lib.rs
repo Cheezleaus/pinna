@@ -421,7 +421,9 @@ pub struct Audio {
     pub playback: Pcm,
     /// The microphones' PCM.
     pub capture: Pcm,
-    /// Which mixer sequences set the card up (`pinna-audio`'s `mixer`).
+    /// Which mixer sequences set the card up (`pinna-audio`'s `mixer`). A
+    /// unit can carry another amplifier than this one: drivers ask
+    /// [`Board::codec`].
     pub codec: Codec,
     /// The speaker's tuning, unless a developer picks another.
     pub speaker: SpeakerTuning,
@@ -483,6 +485,9 @@ pub enum Codec {
     /// signal looped back onto UL9 for the echo canceller (kernel patches
     /// 0210 and 0211, mainline codec drivers).
     Mt8519Max98396,
+    /// As [`Codec::Mt8519Max98396`], on the units that carry a TAS2764
+    /// instead (kernel patch 0241; issue 14).
+    Mt8519Tas2764,
 }
 
 /// How the speaker is tuned: the codec's profile (a mixer control, kernel
@@ -517,7 +522,9 @@ pub enum VolumeCurve {
 /// from 0 to 100, and audio_policy's default speaker curve turns an index
 /// into dB between its points 1:-58, 20:-40, 60:-17 and 100:0. Read by
 /// TECHO5 (MIT, `paths_cannoli.go`, `cannoliCurve`), which plays it with the
-/// amplifier at its unity level, as Pinna does (Speaker Volume 10).
+/// amplifier at the level Fire OS leaves it, as Pinna does. Both amplifiers
+/// share it: on a TAS2764 unit the played level followed it within 1.5 dB
+/// (issue 14; the measurements are in `pinna-audio`'s volume tests).
 const FIRE_OS_ECHO_DOT_5_DB: [f32; 30] = [
     -54.21, -51.37, -44.74, -40.0, -36.55, -33.1, -28.5, -25.63, -22.18, -19.3, -17.0, -14.88,
     -13.6, -12.75, -11.48, -9.35, -7.65, -5.53, -4.68, -4.25, -3.83, -3.4, -2.98, -2.55, -2.13,
@@ -806,8 +813,9 @@ pub static ECHO_2: Board = Board {
 /// discussion #610, 2026-11-21 to 2026-11-23):
 ///
 /// - The speaker plays DL2, the card's playback device 1, routed to eTDM2
-///   and the MAX98396 at a fixed 96 kHz. DL2 takes 16-bit samples and eTDM2
-///   widens them to its 32-bit slots.
+///   and the amplifier at a fixed 96 kHz. DL2 takes 16-bit samples and eTDM2
+///   widens them to its 32-bit slots. The amplifier is a MAX98396 or a
+///   TAS2764, by unit ([`Board::codec`]).
 /// - The microphones are UL9, capture device 9, at 96 kHz: the
 ///   TLV320ADC5140's four slots on lanes 0 to 3, then DL2 looped back on
 ///   lanes 4 and 5. Lanes 0 to 2 are the three microphones; lane 3, the
@@ -862,9 +870,10 @@ pub static ECHO_DOT_5: Board = Board {
         },
         codec: Codec::Mt8519Max98396,
         speaker: SpeakerTuning::ECHO_DOT_5,
-        // One amplifier on eTDM2. Which of DL2's two slots it plays is not
-        // measured; pinnad plays a mono mix, so both loopback lanes carry
-        // what it plays.
+        // One amplifier on eTDM2. Which of DL2's two slots the MAX98396
+        // plays is not measured, and the TAS2764 is set to play half the sum
+        // of both; pinnad plays a mono mix, so both loopback lanes carry
+        // what either plays.
         speaker_channels: SpeakerChannels::Only(Channel::Left),
         // The Echo Dot (2nd gen)'s corner; not measured on this driver.
         speaker_highpass_hz: 150.0,
@@ -894,6 +903,12 @@ const ECHO_DOT_5_MICS: Mics = Mics {
 };
 
 impl Board {
+    /// Which mixer sequences set this unit's sound card up: the board's, or
+    /// those of the amplifier the bootloader found, where units differ.
+    pub fn codec(&self) -> Codec {
+        detect::codec_in(self, Path::new(detect::DT_BASE))
+    }
+
     /// Whether `path`'s device tree `compatible` list names this board's SoC.
     pub fn soc_in(&self, compatible: &Path) -> bool {
         detect::compatible_has(compatible, self.soc.compatible())

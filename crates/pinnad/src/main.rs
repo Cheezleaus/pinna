@@ -196,6 +196,7 @@ fn audio_codec(codec: pinna_hal::board::Codec) -> Codec {
     match codec {
         pinna_hal::board::Codec::Mt8163Aic => Codec::Mt8163Aic,
         pinna_hal::board::Codec::Mt8519Max98396 => Codec::Mt8519Max98396,
+        pinna_hal::board::Codec::Mt8519Tas2764 => Codec::Mt8519Tas2764,
     }
 }
 
@@ -992,7 +993,8 @@ async fn main() -> Result<()> {
     let (shown_tx, shown_rx) = watch::channel([Rgb::OFF; RING_PIXELS]);
 
     // Audio.
-    tracing::info!("audio backend: {backend:?}");
+    let codec = audio_codec(hw.codec());
+    tracing::info!("audio backend: {backend:?}, codec: {codec:?}");
     let audio_backend = match &backend {
         None => "none",
         Some(Backend::EchoDot) => "echodot",
@@ -1010,7 +1012,7 @@ async fn main() -> Result<()> {
         sc.aux_route = aux_output.as_ref().map(|o| o.aux.clone());
         sc.alsa_device = hw.audio.playback.device.into();
         sc.device_rate = hw.audio.playback.rate;
-        sc.profile.codec = audio_codec(hw.audio.codec);
+        sc.profile.codec = codec;
         sc.pcm_status = pcm_status_path(hw.audio.playback.device, false).or(sc.pcm_status.take());
         // The board's tuning, unless a developer named another.
         let tuning = match cfg.audio.speaker_profile.as_deref() {
@@ -1107,7 +1109,7 @@ async fn main() -> Result<()> {
         }
         let mut capture = CaptureConfig::new(b.clone());
         capture.alsa_device = hw.audio.capture.device.into();
-        capture.codec = audio_codec(hw.audio.codec);
+        capture.codec = codec;
         capture.format = capture_format(hw)?;
         capture.pw_target = cfg.audio.capture_target.clone();
         // Where PipeWire's stream is missing, and without PipeWire, pinnad
@@ -1608,6 +1610,13 @@ mod tests {
                 pinna_audio::dsp::FrontEndConfig::default().mic_mask
             );
         }
+    }
+
+    #[test]
+    fn each_echo_dot_5_amplifier_gets_its_own_sequences() {
+        use pinna_hal::board::Codec as Fitted;
+        assert_eq!(audio_codec(Fitted::Mt8519Max98396), Codec::Mt8519Max98396);
+        assert_eq!(audio_codec(Fitted::Mt8519Tas2764), Codec::Mt8519Tas2764);
     }
 
     /// The raw fallback follows the board: its lanes, not the MT8163's nine.

@@ -144,6 +144,27 @@ mod tests {
         assert_eq!(curve_stream_gain(curve, 0), 0.0);
     }
 
+    /// The peak of one reply on the speaker's loopback at each volume, in
+    /// dBFS, on a C2N6L4 with the TAS2764 (janarkaldas-source, issue 14).
+    #[test]
+    fn echo_dot_5_curve_is_what_a_tas2764_unit_played() {
+        const MEASURED: [(u8, f64); 7] = [
+            (10, -45.8),
+            (25, -28.1),
+            (40, -16.8),
+            (55, -10.5),
+            (70, -6.8),
+            (85, -6.0),
+            (100, -2.9),
+        ];
+        let curve = of(SpeakerTuning::ECHO_DOT_5.volume_curve);
+        let top = MEASURED[MEASURED.len() - 1].1;
+        for (p, peak) in MEASURED {
+            let off = (peak - top) - curve_db(curve, p).unwrap();
+            assert!(off.abs() < 1.5, "p={p}: {off:+.2} dB");
+        }
+    }
+
     #[test]
     fn steps_spread_from_one_to_a_hundred_percent() {
         const TWO: [f32; 2] = [-40.0, 0.0];

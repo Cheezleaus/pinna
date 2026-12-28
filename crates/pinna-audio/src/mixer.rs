@@ -59,6 +59,8 @@ pub enum Codec {
     /// The MT8519 Echos: Amazon's AFE routes DL2 to a MAX98396 and a
     /// TLV320ADC5140 to UL9.
     Mt8519Max98396,
+    /// The same with a TAS2764 for the amplifier.
+    Mt8519Tas2764,
 }
 
 /// Microphone PGA volume: LibreEcho's default and hard maximum.
@@ -80,7 +82,7 @@ const ADC_BANKS: [&str; 4] = ["A", "B", "C", "D"];
 pub fn capture_setup(codec: Codec, micpga: u32) -> Vec<MixerCmd> {
     match codec {
         Codec::Mt8163Aic => mt8163_capture_setup(micpga),
-        Codec::Mt8519Max98396 => mt8519_capture_setup(micpga),
+        Codec::Mt8519Max98396 | Codec::Mt8519Tas2764 => mt8519_capture_setup(micpga),
     }
 }
 
@@ -231,26 +233,48 @@ impl Default for SpeakerProfile {
 pub fn playback_arm(profile: &SpeakerProfile) -> Vec<MixerCmd> {
     match profile.codec {
         Codec::Mt8163Aic => mt8163_playback_arm(profile),
-        Codec::Mt8519Max98396 => mt8519_playback_arm(),
+        Codec::Mt8519Max98396 => [mt8519_dl2_to_the_amplifier(), max98396_arm()].concat(),
+        Codec::Mt8519Tas2764 => [mt8519_dl2_to_the_amplifier(), tas2764_arm()].concat(),
     }
 }
 
-/// The MT8519's speaker: DL2 into the amplifier's eTDM2 slots, and the
-/// amplifier out of safe mode, at the level Fire OS leaves it. TECHO5
-/// measured these on one C2N6L4 (see [`mt8519_capture_setup`]): the AFE
-/// routes are off from boot, and the amplifier came up in safe mode, about
-/// 30 dB down, under Amazon's driver. Mainline's `Speaker Volume` runs 0 to
-/// 17 for +4 to +21 dB, so 10 is +14 dB, where Fire OS's playback path
-/// leaves it. `Digital Volume` is left alone. DL3 also reaches the same
-/// outputs; keeping it off is optional.
-fn mt8519_playback_arm() -> Vec<MixerCmd> {
+/// The MT8519's speaker: DL2 into the amplifier's eTDM2 slots. TECHO5 found
+/// these routes off from boot on one C2N6L4 (see [`mt8519_capture_setup`]).
+/// DL3 also reaches the same outputs; keeping it off is optional.
+fn mt8519_dl2_to_the_amplifier() -> Vec<MixerCmd> {
     vec![
         MixerCmd::new("O04 I40 Switch", &["1"]),
         MixerCmd::new("O05 I41 Switch", &["1"]),
         MixerCmd::new("O04 I20 Switch", &["0"]).optional(),
         MixerCmd::new("O05 I21 Switch", &["0"]).optional(),
+    ]
+}
+
+/// The MAX98396 out of safe mode, at the level Fire OS leaves it. TECHO5
+/// measured one C2N6L4: the amplifier came up in safe mode, about 30 dB
+/// down, under Amazon's driver. Mainline's `Speaker Volume` runs 0 to 17 for
+/// +4 to +21 dB, so 10 is +14 dB, where Fire OS's playback path leaves it.
+/// `Digital Volume` is left alone.
+fn max98396_arm() -> Vec<MixerCmd> {
+    vec![
         MixerCmd::new("Safe Mode Switch", &["0"]),
         MixerCmd::new("Speaker Volume", &["10"]),
+    ]
+}
+
+/// The TAS2764 listening to its input, at the level Fire OS leaves it
+/// (`mixer_paths.xml`, "speaker-ti"): 0 dB digital, 201 on a scale of half
+/// dB, and 12 on the amplifier's, +11 dBV plus half a dB a step, so +17 dBV.
+/// `ASI1 Sel` resets to "I2C offset", which is silent. "LeftRightDiv2" is
+/// half the sum of both slots: pinnad's mono mix at its own level.
+/// janarkaldas-source measured these on a C2N6L4 (issue 14): linear within
+/// 1 dB from -30 to -1 dBFS. `Speaker Volume` isn't the MAX98396's control
+/// of that name: its 10 would be about -95 dB here.
+fn tas2764_arm() -> Vec<MixerCmd> {
+    vec![
+        MixerCmd::new("ASI1 Sel", &["LeftRightDiv2"]),
+        MixerCmd::new("Speaker Volume", &["201"]),
+        MixerCmd::new("Amp Gain Volume", &["12"]),
     ]
 }
 
@@ -285,8 +309,8 @@ fn mt8163_playback_arm(profile: &SpeakerProfile) -> Vec<MixerCmd> {
 }
 
 /// `power_output_controls`: amp on while the codec stays muted. The caller
-/// waits [`AMP_SETTLE`] afterwards. The MT8519's amplifier powers with the
-/// stream through DAPM, so it has nothing to do here, nor in the unmute and
+/// waits [`AMP_SETTLE`] afterwards. The MT8519's amplifiers power with the
+/// stream in their drivers, so it has nothing to do here, nor in the unmute and
 /// disable sequences.
 pub fn playback_power(codec: Codec) -> Vec<MixerCmd> {
     match codec {
@@ -294,7 +318,7 @@ pub fn playback_power(codec: Codec) -> Vec<MixerCmd> {
             MixerCmd::new("MFP Gpio Mute", &["On"]),
             MixerCmd::new("Ext_Speaker_Amp_Switch", &["On"]),
         ],
-        Codec::Mt8519Max98396 => Vec::new(),
+        Codec::Mt8519Max98396 | Codec::Mt8519Tas2764 => Vec::new(),
     }
 }
 
@@ -304,7 +328,7 @@ pub const AMP_SETTLE: std::time::Duration = std::time::Duration::from_millis(30)
 pub fn playback_unmute(codec: Codec) -> Vec<MixerCmd> {
     match codec {
         Codec::Mt8163Aic => vec![MixerCmd::new("MFP Gpio Mute", &["Off"])],
-        Codec::Mt8519Max98396 => Vec::new(),
+        Codec::Mt8519Max98396 | Codec::Mt8519Tas2764 => Vec::new(),
     }
 }
 
@@ -315,7 +339,7 @@ pub fn playback_disable(codec: Codec) -> Vec<MixerCmd> {
             MixerCmd::new("MFP Gpio Mute", &["On"]),
             MixerCmd::new("Ext_Speaker_Amp_Switch", &["Off"]),
         ],
-        Codec::Mt8519Max98396 => Vec::new(),
+        Codec::Mt8519Max98396 | Codec::Mt8519Tas2764 => Vec::new(),
     }
 }
 
@@ -665,11 +689,39 @@ mod tests {
     }
 
     #[test]
-    fn mt8519_amplifier_powers_with_the_stream() {
-        let c = Codec::Mt8519Max98396;
-        assert!(playback_power(c).is_empty());
-        assert!(playback_unmute(c).is_empty());
-        assert!(playback_disable(c).is_empty());
+    fn the_tas2764_gets_its_own_levels_and_no_max98396_control() {
+        let cmds = playback_arm(&SpeakerProfile {
+            codec: Codec::Mt8519Tas2764,
+            ..Default::default()
+        });
+        assert_eq!(
+            flat(&cmds),
+            [
+                "O04 I40 Switch=1",
+                "O05 I41 Switch=1",
+                "O04 I20 Switch=0",
+                "O05 I21 Switch=0",
+                "ASI1 Sel=LeftRightDiv2",
+                "Speaker Volume=201",
+                "Amp Gain Volume=12",
+            ]
+        );
+        let optional: Vec<bool> = cmds.iter().map(|c| c.optional).collect();
+        assert_eq!(optional, [false, false, true, true, false, false, false]);
+        // The microphones don't depend on the amplifier.
+        assert_eq!(
+            capture_setup(Codec::Mt8519Tas2764, MICPGA_DEFAULT),
+            capture_setup(Codec::Mt8519Max98396, MICPGA_DEFAULT)
+        );
+    }
+
+    #[test]
+    fn mt8519_amplifiers_power_with_the_stream() {
+        for c in [Codec::Mt8519Max98396, Codec::Mt8519Tas2764] {
+            assert!(playback_power(c).is_empty());
+            assert!(playback_unmute(c).is_empty());
+            assert!(playback_disable(c).is_empty());
+        }
     }
 
     /// Every codec a board names has sequences here (ADR 0032).
@@ -679,6 +731,7 @@ mod tests {
             let codec = match m.board().audio.codec {
                 pinna_board::Codec::Mt8163Aic => Codec::Mt8163Aic,
                 pinna_board::Codec::Mt8519Max98396 => Codec::Mt8519Max98396,
+                pinna_board::Codec::Mt8519Tas2764 => Codec::Mt8519Tas2764,
             };
             let profile = SpeakerProfile {
                 codec,
