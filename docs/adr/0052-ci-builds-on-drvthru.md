@@ -31,9 +31,10 @@ workflow build, and how they sign in there) and ADR 0015 (release builds).
   tenant lets in this repository's `main`, its `v*` tags and pull requests
   from its own branches. GitHub gives a pull request from a fork no identity,
   so it builds nothing there, as before.
-- The tenant tells repositories and refs apart, not workflows. The website's
-  workflow (`deploy-site.yml`) has `id-token: write` too and runs on `main`,
-  so its jobs could sign in as well.
+- The tenant tells repositories and refs apart, not workflows. A job of any
+  workflow on `main` that has `id-token: write` could sign in. Besides the
+  build jobs only the website's deploy job (`deploy-site.yml`) has it, which
+  GitHub Pages needs; it runs one action and no code from npm.
 - A dry run of the release workflow is started on `main`. From another branch
   it needs that branch in the tenant's trust.
 - The release workflow has the parts built on drvthru and copies them to its
