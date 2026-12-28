@@ -12,7 +12,9 @@ status files became data, as below. The 7-microphone calibration stays
 the MT8163's, since no other board has that record. The image files listed
 under "Not in this step" gained the MT8519's values in place (the USB
 gadget's idme ids, the PipeWire units' conditions and a graph chosen by the
-SoC); moving them to the description is still to do.
+SoC); moving them to the description is still to do. Amended 2026-12-28: one
+board can carry either of two amplifiers (ADR 0035), so `Board::codec()` reads
+the fitted one from the device tree; `audio.codec` is the default.
 
 ## Context
 
@@ -141,8 +143,7 @@ SoC); moving them to the description is still to do.
   device names and the tuning. Its tests, through a development
   dependency, check its constants against every board.
   The mixer sequences stay in `pinna-audio`. The board names them
-  (`Codec`); with one codec nothing chooses yet, and a second makes pinnad
-  choose by it.
+  (`Codec`), and pinnad chooses by it.
 - A second SoC adds variants to the driver enums (ring, codec, Wi-Fi),
   names its switch's files, and makes the ring size, the microphones, the
   PCM formats and their status files data where the tests above fail.
