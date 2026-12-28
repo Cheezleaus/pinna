@@ -30,7 +30,9 @@ The Echo Dot (5th gen) has a different platform: a MediaTek MT8519 processor,
 which also runs Pinna in 32-bit ARM mode, and 512 MB of memory. It has three
 microphones, a ring of 12 RGB LEDs under the edge of its sphere, three buttons
 and a hardware switch that cuts the microphones, a speaker amplifier and
-Wi-Fi on a MediaTek MT7663 chip. Its system is on NAND flash, in UBI volumes
+Wi-Fi on a MediaTek MT7663 chip. The ring's LED controller is an IS31FL3246,
+an LP5036 or an AW21036, depending on the unit, and Pinna finds the one that is
+fitted. Its system is on NAND flash, in UBI volumes
 instead of eMMC partitions, and its USB is on test pads under its foot. Its bootloader is
 Amazon's U-Boot, which loads a boot image in a different format and has no
 fastboot mode. The rest of this page describes the Echo (2nd gen) and the Echo

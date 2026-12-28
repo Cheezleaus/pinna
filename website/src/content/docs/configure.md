@@ -190,7 +190,7 @@ The connection to Home Assistant. See
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `backend` | `"auto"` | How Pinna drives the ring: `"auto"`, `"is31"` (the ring's LED driver), `"mock"` (prints frames, for testing) or `"none"` |
+| `backend` | `"auto"` | How Pinna drives the ring: `"auto"`, `"is31"` (the ring's LED controller, whichever chip it is; `pinnad` doesn't start without one), `"mock"` (prints frames, for testing) or `"none"` |
 | `brightness` | `255` | The highest brightness the LED driver may use. Pinna treats values above 100 as 100, which is full brightness. To dim the ring, use the **LED brightness** entity instead |
 
 ### `[api]`

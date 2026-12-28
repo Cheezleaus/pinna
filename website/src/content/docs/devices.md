@@ -76,12 +76,12 @@ label doesn't say which ones yours has. Pinna supports these:
 | Part | Supported |
 | --- | --- |
 | Speaker amplifier | Maxim MAX98396 or Texas Instruments TAS2764 |
-| Ring controller | ISSI IS31FL3246 |
+| Ring controller | ISSI IS31FL3246, Texas Instruments LP5036 or Awinic AW21036 |
 | Microphone converter | Texas Instruments TLV320ADC5140 |
 
-Pinna detects the amplifier when it starts, so you don't need to set anything.
-With another ring controller the ring stays dark, and with another microphone
-converter the satellite doesn't hear you.
+Pinna detects the amplifier and the ring controller when it starts, so you
+don't need to set anything. With another microphone converter the satellite
+doesn't hear you.
 
 With the parts above, this works:
 

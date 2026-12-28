@@ -58,7 +58,7 @@ volume:     40%
 home assistant: connected, voice subscribed
 wake word:  "Okay Nabu" (armed)
 audio:      echodot-pipewire
-leds:       is31
+leds:       is31fl3236
 timers:
   Pasta: 4m 32s left of 10m 00s
 ```
@@ -68,6 +68,8 @@ timers:
 - `last start` says how the start before this one ended, for example
   `restarted (update)`. It is left out when the device can't tell.
 - `phase` is `idle`, `listening`, `thinking` or `speaking`.
+- `leds` is the chip that drives the ring, or `none` without a ring. It can
+  also be `mock`, or `virtual` on the virtual Echo Dot.
 - `muted` is `no`, `yes (hardware)`, `yes (software)` or
   `yes (hardware, software)`.
 - `voice subscribed` means Home Assistant has an Assist pipeline for the
