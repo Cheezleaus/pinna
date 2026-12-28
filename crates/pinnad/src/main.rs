@@ -55,6 +55,7 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use clap::Parser;
+use pinna_audio::chain::BassLimit;
 use pinna_audio::dsp::{CaptureFormat, SampleFormat};
 use pinna_audio::mixer::Codec;
 use pinna_audio::speaker::pcm_status_path;
@@ -206,6 +207,26 @@ fn volume_curve(curve: pinna_hal::board::VolumeCurve) -> VolumeCurve {
         pinna_hal::board::VolumeCurve::LibreEcho => VolumeCurve::LibreEcho,
         pinna_hal::board::VolumeCurve::Steps(steps) => VolumeCurve::Steps(steps),
     }
+}
+
+/// The gains and the speaker chain of the board's own output (ADR 0004).
+fn tune_speaker(sc: &mut SpeakerConfig, audio: &pinna_hal::board::Audio, tuning: &SpeakerTuning) {
+    sc.pre_gain_db = tuning.pre_gain_db;
+    sc.aux_gain_db = audio.aux_gain_db;
+    sc.volume_boost = tuning.volume_boost;
+    // A speaker that plays one channel gets a mono mix (ADR 0004).
+    sc.mono = matches!(
+        audio.speaker_channels,
+        pinna_hal::board::SpeakerChannels::Only(_)
+    );
+    // The corner and the bass limit protect the driver, so they follow the
+    // board, also when a developer names another tuning.
+    sc.highpass_hz = audio.speaker_highpass_hz;
+    sc.bass_limit = audio.speaker_bass_limit.map(|b| BassLimit {
+        below_hz: b.below_hz,
+        ceiling_dbfs: b.ceiling_dbfs,
+    });
+    sc.volume_curve = volume_curve(tuning.volume_curve);
 }
 
 /// What the board's capture PCM delivers, for the microphone front end.
@@ -1030,16 +1051,7 @@ async fn main() -> Result<()> {
         };
         sc.profile.codec_flat = tuning.codec_profile == Some(pinna_hal::board::CodecProfile::Flat);
         if echo_dot {
-            sc.pre_gain_db = tuning.pre_gain_db;
-            sc.volume_boost = tuning.volume_boost;
-            // A speaker that plays one channel gets a mono mix (ADR 0004).
-            sc.mono = matches!(
-                hw.audio.speaker_channels,
-                pinna_hal::board::SpeakerChannels::Only(_)
-            );
-            // The corner protects the driver, so it follows the board.
-            sc.highpass_hz = hw.audio.speaker_highpass_hz;
-            sc.volume_curve = volume_curve(tuning.volume_curve);
+            tune_speaker(&mut sc, &hw.audio, &tuning);
         }
         Arc::new(Speaker::new(sc))
     });
@@ -1574,6 +1586,19 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_echo_2_speaker_and_the_jack_get_the_boards_gains() {
+        let audio = pinna_hal::board::ECHO_2.audio;
+        let mut sc = SpeakerConfig::new(Backend::EchoDot);
+        tune_speaker(&mut sc, &audio, &audio.speaker);
+        assert_eq!((sc.pre_gain_db, sc.aux_gain_db), (12.0, 12.0));
+        assert!(!sc.volume_boost && sc.mono);
+        // The Dot's tuning, picked by a developer, keeps the woofer's limit.
+        tune_speaker(&mut sc, &audio, &SpeakerTuning::FLAT);
+        assert_eq!(sc.pre_gain_db, 6.0);
+        assert_eq!(sc.bass_limit.map(|b| b.ceiling_dbfs), Some(-14.5));
+    }
 
     #[test]
     fn finds_a_group_id_by_name() {

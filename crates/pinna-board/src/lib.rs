@@ -433,10 +433,23 @@ pub struct Audio {
     /// The speaker chain's high-pass corner, in Hz: what the driver can
     /// reproduce. It follows the model, not the tuning a developer picks.
     pub speaker_highpass_hz: f32,
+    /// How loud the speaker's bass may get, where the driver needs it held
+    /// down apart from the rest. It follows the model, as the corner does.
+    pub speaker_bass_limit: Option<BassLimit>,
     /// A 3.5 mm jack that the playback can go to instead of the speaker
     /// (ADR 0004): the kernel's "Headphone Output Switch" and its
     /// SW_HEADPHONE_INSERT switch. The owner then chooses the output.
     pub aux_output: bool,
+    /// Gain on the jack on top of the volume curve. The speaker's tuning
+    /// doesn't apply there.
+    pub aux_gain_db: f32,
+}
+
+/// A ceiling on the part of the signal under a corner frequency.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BassLimit {
+    pub below_hz: f32,
+    pub ceiling_dbfs: f32,
 }
 
 /// A channel of the stereo playback PCM.
@@ -558,11 +571,16 @@ impl SpeakerTuning {
         pre_gain_db: 6.0,
         volume_boost: true,
     };
-    /// The Echo (2nd gen): the codec's own profile, no extra gain.
+    /// The Echo (2nd gen): the codec's own profile, and +12 dB, so that the
+    /// curve ends at full scale instead of 12 dB under it. LibreEcho's chain
+    /// for this model adds 11.5 to 13 dB after the same curve, and TECHO5
+    /// played it without Amazon's tuning at 0 dB at the top (ADR 0004). The
+    /// boost is measured from the Dot's own EQ files and doesn't apply. Not
+    /// measured on a device yet.
     pub const RADAR: SpeakerTuning = SpeakerTuning {
         codec_profile: Some(CodecProfile::Radar),
         volume_curve: VolumeCurve::LibreEcho,
-        pre_gain_db: 0.0,
+        pre_gain_db: 12.0,
         volume_boost: false,
     };
     /// The Echo Dot (5th gen): Fire OS's own volume curve, with no profile
@@ -725,11 +743,18 @@ const MT8163_AUDIO: Audio = Audio {
     speaker_channels: SpeakerChannels::Only(Channel::Right),
     // The Echo Dot (2nd gen)'s single 40 mm driver.
     speaker_highpass_hz: 150.0,
+    // The corner already keeps the bass out of it.
+    speaker_bass_limit: None,
     // Both MT8163 Echos have the jack, and boot the device tree that names
     // its contact (kernel patch 0034). Checked on an Echo Dot (2nd gen) only:
     // plugging and unplugging during playback moved the sound both ways
     // (discussion #7, 2026-12-03).
     aux_output: true,
+    // Volume 100 is full scale, where Fire OS's curve for the line output
+    // ends too (VolumeCurves.xml, build 8149, Echo Dot (2nd gen)). Fire OS
+    // adds +5 dB in the codec's output driver, which Pinna leaves at 0 dB
+    // (ADR 0004). The level at the jack is not measured yet.
+    aux_gain_db: 12.0,
 };
 
 /// The seven-microphone array of both MT8163 Echos (LibreEcho's
@@ -798,10 +823,20 @@ pub static ECHO_2: Board = Board {
         // The woofer is meant to play down to 40 Hz: Amazon's tuning for
         // this model lifts 40-80 and 80-125 Hz by 3 to 8 dB over
         // 500-1000 Hz. Below that it adds excursion and no audible sound,
-        // and the stock firmware holds everything under 70 Hz at 20:1 with
-        // a limiter Pinna doesn't have. TECHO5's measurements (MIT) off a
+        // and the stock firmware holds everything under 70 Hz at 20:1.
+        // TECHO5's measurements (MIT) off a
         // unit, 2026-10-16: echod/internal/lib/asp/asp_test.go and asp.go.
         speaker_highpass_hz: 40.0,
+        // Amazon's compressor for this model limits everything under 200 Hz
+        // at -9 dBFS after its trim (LibreEcho's speaker_mbcl.h). With these
+        // values no tone up to 200 Hz passes that, and none up to 150 Hz is
+        // louder than before the +12 dB, counting what the split leaves in
+        // the high band. It leaves room for the 1.2 dB the codec's crossover
+        // adds near 92 Hz (kernel patch 0015's coefficients; ADR 0004).
+        speaker_bass_limit: Some(BassLimit {
+            below_hz: 300.0,
+            ceiling_dbfs: -14.5,
+        }),
         ..MT8163_AUDIO
     },
     mics: MT8163_MICS,
@@ -878,8 +913,10 @@ pub static ECHO_DOT_5: Board = Board {
         speaker_channels: SpeakerChannels::Only(Channel::Left),
         // The Echo Dot (2nd gen)'s corner; not measured on this driver.
         speaker_highpass_hz: 150.0,
+        speaker_bass_limit: None,
         // No 3.5 mm jack.
         aux_output: false,
+        aux_gain_db: 0.0,
     },
     mics: ECHO_DOT_5_MICS,
     wifi: Wifi::Mt7663Sdio,
@@ -1033,6 +1070,7 @@ mod tests {
             Audio {
                 speaker: SpeakerTuning::FLAT,
                 speaker_highpass_hz: 150.0,
+                speaker_bass_limit: None,
                 ..b.audio
             },
             a.audio

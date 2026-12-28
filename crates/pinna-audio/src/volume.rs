@@ -124,6 +124,28 @@ mod tests {
         }
     }
 
+    /// Volume 100 reaches full scale on the Echo (2nd gen)'s speaker and on
+    /// the jack of every board that has one, and no volume goes past it: the
+    /// limiter has nothing to do there (ADR 0004).
+    #[test]
+    fn the_echo_2_and_the_jack_end_at_full_scale() {
+        use pinna_board::{ECHO_2, Model};
+        let speaker = ECHO_2.audio.speaker;
+        assert!(!speaker.volume_boost);
+        let mut gains = vec![(speaker.volume_curve, speaker.pre_gain_db)];
+        for board in Model::ALL.map(|m| m.board()) {
+            if board.audio.aux_output {
+                gains.push((board.audio.speaker.volume_curve, board.audio.aux_gain_db));
+            }
+        }
+        assert_eq!(gains.len(), 3, "both MT8163 Echos have a jack");
+        for (curve, gain) in gains {
+            let db = |p| curve_db(of(curve), p).unwrap() + f64::from(gain);
+            assert_eq!(db(100), 0.0);
+            assert!((1..=100).all(|p| db(p) <= 0.0));
+        }
+    }
+
     #[test]
     fn echo_dot_5_follows_fire_os_steps() {
         let curve = of(SpeakerTuning::ECHO_DOT_5.volume_curve);

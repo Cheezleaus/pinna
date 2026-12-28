@@ -16,7 +16,7 @@
 //! under the live lane and while [`Speaker::duck`] is held. The live lane is
 //! ducked under the voice lane and while the duck is held.
 
-use crate::chain::LOOKAHEAD;
+use crate::chain::{BassLimit, SpeakerChain};
 use crate::clock::{PointerAnchor, monotonic_now, parse_avail_min, parse_boundary, parse_pointer};
 use crate::decode::{OUT_RATE, Pcm};
 use crate::live::{LiveCmd, LiveHandle, LiveLane};
@@ -106,8 +106,10 @@ pub struct SpeakerConfig {
     /// Media level while ducked, in dB (<= 0).
     pub duck_db: f32,
     /// Fixed gain on top of the volume curve, in dB (the speaker's
-    /// loudness calibration).
+    /// loudness calibration). Not on AUX.
     pub pre_gain_db: f32,
+    /// The same on AUX.
+    pub aux_gain_db: f32,
     /// Extra gain at the top of the volume range ([`top_boost_db`]), applied
     /// in the Echo Dot speaker chain, whose limiter keeps it under full scale.
     pub volume_boost: bool,
@@ -121,6 +123,9 @@ pub struct SpeakerConfig {
     pub mono: bool,
     /// The Echo Dot speaker chain's high-pass corner, in Hz (the board's).
     pub highpass_hz: f32,
+    /// The Echo Dot speaker chain's limit on the bass (the board's). Not on
+    /// AUX.
+    pub bass_limit: Option<BassLimit>,
     /// The playback PCM's frame rate: [`OUT_RATE`], or twice it, which is
     /// upsampled to at the end of the chain (the Echo Dot (5th gen)'s PCM is
     /// fixed at 96 kHz). The player's `-r`; the PipeWire player stays at
@@ -163,11 +168,13 @@ impl SpeakerConfig {
             lead: Duration::from_millis(100),
             duck_db: -20.0,
             pre_gain_db: 0.0,
+            aux_gain_db: 0.0,
             volume_boost: false,
             volume_curve: VolumeCurve::LibreEcho,
             pcm_status: Some("/proc/asound/card0/pcm23p/sub0/status".into()),
             mono: false,
             highpass_hz: crate::refsink::SpeakerEq::HIGHPASS_HZ,
+            bass_limit: None,
             device_rate: OUT_RATE,
         }
     }
@@ -1506,11 +1513,12 @@ impl Actor {
                 continue; // not due yet
             }
             let volume = self.volume.load(Ordering::Relaxed);
-            let pre = if headphone {
-                1.0
+            let pre_db = if headphone {
+                self.cfg.aux_gain_db
             } else {
-                10f32.powf(self.cfg.pre_gain_db / 20.0)
+                self.cfg.pre_gain_db
             };
+            let pre = 10f32.powf(pre_db / 20.0);
             let mut gain = curve_gain(self.cfg.volume_curve, volume) * pre;
             // An alarm sounds at least at its floor, however low the volume (ADR 0046).
             if let Some(floor) = self.feeder.floor() {
@@ -1625,6 +1633,14 @@ impl Actor {
         if let Some(c) = self.clocks.as_mut() {
             c.spk.reset();
         }
+        let chain = echo.then(|| {
+            if headphone {
+                SpeakerChain::new(false, 0.0, None)
+            } else {
+                SpeakerChain::new(self.cfg.mono, self.cfg.highpass_hz, self.cfg.bass_limit)
+            }
+        });
+        let chain_delay = chain.as_ref().map_or(0, SpeakerChain::delay_frames);
         let rate = f64::from(OUT_RATE) * (1.0 + self.clocks.as_ref().map_or(0.0, |c| c.d_spk));
         let mut session = Session {
             sink,
@@ -1633,13 +1649,7 @@ impl Actor {
             anchor_frame: 0,
             rate,
             frames_written: 0,
-            chain: echo.then(|| {
-                if headphone {
-                    crate::chain::SpeakerChain::new(false, 0.0)
-                } else {
-                    crate::chain::SpeakerChain::new(self.cfg.mono, self.cfg.highpass_hz)
-                }
-            }),
+            chain,
             upsampler: (factor == 2).then(Upsampler2x::new),
             // The PCM just opened: its pointer counts this session's frames.
             pointer: self
@@ -1647,11 +1657,7 @@ impl Actor {
                 .is_some()
                 .then(|| PointerAnchor::new(f64::from(OUT_RATE))),
             heard_delay: self.cfg.profile.output_delay
-                + if echo {
-                    Duration::from_secs_f64(LOOKAHEAD as f64 / f64::from(OUT_RATE))
-                } else {
-                    Duration::ZERO
-                }
+                + Duration::from_secs_f64(chain_delay as f64 / f64::from(OUT_RATE))
                 // The upsampler's filter delays the signal after the
                 // pointer's frame counting.
                 + if factor == 2 {
@@ -2929,6 +2935,52 @@ mod tests {
         }));
         drop(sp);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The loudest sample of a full-scale 1 kHz tone at volume 100, as the
+    /// player gets it.
+    async fn peak_at_full_volume(tag: &str, set: impl FnOnce(&mut SpeakerConfig)) -> i32 {
+        let (dir, mut cfg) = fake_echodot(tag, "RUNNING");
+        cfg.initial_volume = 100;
+        cfg.mono = true;
+        set(&mut cfg);
+        let pcm_path = dir.join("pcm");
+        std::fs::write(
+            &cfg.aplay_bin,
+            format!("#!/bin/sh\ncat > '{}'\n", pcm_path.display()),
+        )
+        .unwrap();
+        let sp = Speaker::new(cfg);
+        sp.play_pcm(crate::tone::beep(1_000.0, 300, 1.0))
+            .await
+            .unwrap();
+        let pcm = std::fs::read(pcm_path).unwrap();
+        drop(sp);
+        std::fs::remove_dir_all(dir).unwrap();
+        pcm.chunks_exact(2)
+            .map(|s| i32::from(i16::from_le_bytes([s[0], s[1]])).abs())
+            .max()
+            .unwrap()
+    }
+
+    /// AUX takes its own gain and the speaker takes its own, each on its
+    /// route only (ADR 0004).
+    #[tokio::test]
+    async fn aux_and_the_speaker_each_take_their_own_gain() {
+        let gains = |cfg: &mut SpeakerConfig| {
+            cfg.pre_gain_db = 6.0;
+            cfg.aux_gain_db = 12.0;
+        };
+        let aux = peak_at_full_volume("aux-gain", |cfg| {
+            gains(cfg);
+            cfg.profile.headphone = true;
+        })
+        .await;
+        // The curve's -12 dB and +12 dB: full scale, under the limiter.
+        assert!((31_000..=32_767).contains(&aux), "aux peak {aux}");
+        let speaker = peak_at_full_volume("speaker-gain", gains).await;
+        // 6 dB less.
+        assert!((15_500..=16_700).contains(&speaker), "speaker {speaker}");
     }
 
     /// The echo canceller reads what the speaker plays from the microphones'
