@@ -128,6 +128,7 @@ python3 tests/kernel/test-mt8519-bt-wait.py
 python3 tests/kernel/test-mt8519-one-stream.py
 python3 tests/kernel/test-mt8519-amp-irq.py
 python3 tests/kernel/test-mt8519-amp-reset.py
+python3 tests/kernel/test-mt8519-ring.py
 python3 tests/kernel/test-mt8519-tas2764.py
 ```
 
