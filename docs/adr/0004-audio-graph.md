@@ -19,6 +19,9 @@ Amended 2026-12-13: on the MT8163 Echos the owner chooses where the speaker
 session plays: the built-in speaker, the 3.5 mm jack (AUX), or Automatic,
 which follows the jack. The echo canceller's reference there is the mean of
 both loopback lanes.
+Amended 2026-12-28: the Echo (2nd gen)'s speaker and the jack get +12 dB, so
+that volume 100 is full scale, and the Echo (2nd gen)'s woofer band gets a
+limiter of its own. Not measured on a device yet.
 
 ## Context
 
@@ -66,8 +69,9 @@ opens and closes,
 and the speaker chain — a mono mix on boards whose speaker plays one channel,
 a high-pass at the board's corner (150 Hz on the Echo Dot (2nd gen), 40 Hz on
 the Echo (2nd gen)), the stock firmware's extra gain
-above 70 % volume (up to +14.5 dB at 100 %) and a look-ahead peak limiter at
-−0.1 dBFS). The echo canceller's reference comes from the microphones' own
+above 70 % volume (up to +14.5 dB at 100 %) on the Echo Dot (2nd gen), a
+limiter on the band under 300 Hz on the Echo (2nd gen), and a look-ahead peak
+limiter at −0.1 dBFS). The echo canceller's reference comes from the microphones' own
 loopback lanes, in their frames and on their clock, so pinnad no longer
 writes a copy of what it plays. Until 2026-11-24 it wrote a 16 kHz copy into
 WebRTC's reference sink, `dot_ref`; that copy came 2.05–2.16 s late through a
@@ -76,6 +80,40 @@ twice within 12 s. The speaker's clock drifts against the CPU's (≈ +320 ppm),
 so pinnad fits it from the PCM's hardware pointer
 (`/proc/asound/card0/pcm*/sub0/status`) and paces the speaker at its measured
 rate.
+The Echo (2nd gen)'s speaker gets +12 dB over the volume curve and no extra
+gain above 70 % (amended 2026-12-28). Until then it got none, and played
+12 dB under full scale at volume 100:
+
+- The curve is LibreEcho's, whose chain for this model adds 11.5 to 13 dB
+  below its compressors' thresholds (its headers run on 200, 500 and 1000 Hz
+  tones, 2026-12-28). Pinna had taken the curve without the chain.
+- TECHO5 played this speaker without Amazon's tuning at 0 dB at its top step.
+  It works out the stock firmware as 8.7 dB louder still (`paths_dot.go`,
+  `paths_radar_dot.go`). That comes from Amazon's equalizer and four-band
+  compressor, which Pinna doesn't have, so Pinna stops at full scale. The
+  Dot's +14.5 dB is the gain of the Dot's own EQ files and says nothing about
+  this speaker.
+- Amazon's compressor keeps the woofer safe: under 70 Hz 20:1 from −25 dB, 70
+  to 200 Hz 10:1 from −18 dB, both limited at −12 dB before a +3 dB trim
+  (LibreEcho's `speaker_mbcl.h`; TECHO5 reads the same lowest band). So the
+  stock firmware never sends the woofer more than −9 dBFS under 200 Hz. Pinna
+  splits the signal at 300 Hz (fourth-order Linkwitz-Riley) and limits the
+  low band at −14.5 dBFS. The split isn't a wall: near the corner the high
+  band, which isn't limited, carries part of a tone. The corner and the
+  ceiling allow for it. No tone up to 150 Hz plays louder than the most
+  Pinna sent before the +12 dB (−12 dBFS, less the 40 Hz high-pass), and none
+  up to 200 Hz passes −9 dBFS. Bass under the ceiling gets the full +12 dB.
+  Under 70 Hz Pinna still allows more than the stock compressor, as before.
+- The codec's crossover for this model lifts by up to 1.2 dB near 92 Hz
+  (computed from the coefficients in kernel patch 0015), which would clip the
+  DAC on full-scale bass. The low band's ceiling leaves room for it. The
+  tweeter's side lifts by 0.8 dB at 8 kHz and 2.7 dB at 15 kHz: only a
+  full-scale tone up there could clip.
+- Against it: LibreEcho measured strong distortion on loud steady tones and
+  capped its curve for it (H3 at −11 to −14 dBc, 200 and 500 Hz, its commit
+  cfba2dba2). Its chain sent about −8 dBFS there by our replay. Whether this
+  speaker plays music cleanly at full scale is to be measured before release.
+
 The amp cracks every time it powers up: about −34 dBFS at the microphones,
 ~30 dB above a quiet room, whatever the codec, MFP2 and headphone-driver state
 (measured; −20 dBFS if the codec is still off). Switching it off is silent.
@@ -117,9 +155,21 @@ The board says which models have the jack (`Audio::aux_output`); the Echo Dot
   state for 1 s, so a cable that is half in doesn't cycle the amplifier, which
   cracks at every power-up. On AUX the amplifier stays off and doesn't crack.
 - **AUX carries stereo at the flat codec profile**, without the speaker
-  chain's mono mix, high-pass, the tuning's pre-gain (+6 dB on the Echo Dot
-  (2nd gen)) and the extra gain above 70 %. The volume curve and
-  the limiter stay; the external speaker's own volume sets the rest.
+  chain's mono mix, high-pass, bass limiter, the tuning's pre-gain and the
+  extra gain above 70 %. It has a gain of its own (below). The volume curve
+  and the peak limiter stay; the external speaker's own volume sets the rest.
+- **AUX gets +12 dB: volume 100 is full scale, and never more** (amended
+  2026-12-28). LibreEcho's curve stops at −12 dB because its speaker chains
+  add gain after it, and AUX has no such chain. Fire OS's own curve for the
+  line output also ends at 0 dB (`VolumeCurves.xml` and
+  `default_volume_tables.xml`, build 8149, read from an Echo Dot (2nd gen)).
+  Fire OS then sets the codec's output driver to +5 dB there
+  (`HP Driver Gain Volume` 11, `ext_headphone_output` in
+  `audio_device.xml`); Pinna leaves it at 0 dB (6). So nothing in the digital
+  path can clip, the analog stage isn't asked for more than its nominal
+  level, and headphones get at most 5 dB less than Fire OS gave them. The
+  extra gain above 70 % stays off: it would push past full scale, into the
+  limiter. The +5 dB waits for a measurement of the jack at full scale.
 - **The echo canceller's reference on the MT8163 Echos is the mean of both
   loopback lanes.** On the built-in speaker pinnad plays a mono mix, so both
   lanes carry the same signal and nothing changes. On AUX they carry the two

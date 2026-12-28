@@ -61,7 +61,8 @@ added on its main branch up to 2026-11-11 (commit 9d2f15e).
     the monotonic clock). The start of the mapping is the moment the PCM was
     seen running, so its offset is known only to the polling interval.
   - The speaker chain's limiter delays the output by a fixed 64 frames
-    (1.3 ms). The path after the hardware pointer (I2S, codec, amplifier)
+    (1.3 ms; 128 frames on the Echo (2nd gen)'s speaker since 2026-12-28).
+    The path after the hardware pointer (I2S, codec, amplifier)
     adds a small fixed delay that has not been measured.
   - The media lane already resamples a live source with a variable ratio
     (`VarResampler`) and applies a stream's own volume.
@@ -185,7 +186,8 @@ added on its main branch up to 2026-11-11 (commit 9d2f15e).
 10. **When a frame sounds.** The speaker session corrects the offset of its
    frame-to-time mapping, not only its rate, from the hardware pointer and
    its timestamp. The time a frame is heard is that mapping, plus the
-   limiter's 64 frames, plus a fixed delay per model for the path after the
+   limiter's 64 frames (128 on the Echo (2nd gen)'s speaker, which has a
+   second limiter for its bass, ADR 0004), plus a fixed delay per model for the path after the
    pointer, measured on each device and recorded with its evidence. Until
    measured it is 0.
 11. **A timed source in the media lane.** For each 20 ms chunk it mixes, the
