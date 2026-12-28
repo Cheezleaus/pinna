@@ -123,9 +123,16 @@ On the devices:
 - **The audio output choice hasn't run on a satellite yet.** An earlier
   version that only followed the 3.5 mm jack moved the sound both ways on an
   Echo Dot (2nd gen) while it played. The jack of the Echo (2nd gen) isn't
-  checked yet, and how well the echo canceller removes an external speaker's
-  sound isn't measured. See
+  checked yet. The jack of both now plays 12 dB louder at the same volume
+  than up to 0.10.0-beta.5, so turn the volume down before you use headphones.
+  The level at the jack, and how well the echo canceller
+  removes an external speaker's sound, aren't measured. See
   [Play through the 3.5 mm jack](/docs/audio/#play-through-the-35-mm-jack).
+- **The louder speaker of the Echo (2nd gen) hasn't run on a satellite yet.**
+  It plays 12 dB louder at the same volume than up to 0.10.0-beta.5, with a
+  limiter on the bass.
+  Whether it plays music cleanly at volume 100 isn't measured. See
+  [Volume](/docs/audio/#volume).
 - **The microphone stream hasn't run on a satellite yet.** On an Echo
   (2nd gen) or an Echo Dot (2nd gen), it averages the seven microphones and
   cancels the satellite's own sound. On recordings from

@@ -56,8 +56,8 @@ it with `pinnad`, which points the ring at them.
 In tests on recordings, played through the same code on a computer, the echo
 cancellation lowered the satellite's own music and speech by about 26 dB in
 the speech range on an Echo Dot (2nd gen) at volume 55, and by about 13 dB on
-an Echo (2nd gen) at volume 75. In a typical second it removed about 22 and
-20 dB. The stream hasn't run on a satellite yet. In the first seconds of new
+an Echo (2nd gen), at a level that is now volume 50. In a typical second it
+removed about 22 and 20 dB. Louder playback isn't measured. The stream hasn't run on a satellite yet. In the first seconds of new
 audio more echo remains: the canceller takes some seconds to adapt to the
 room.
 
@@ -127,9 +127,17 @@ more audio before it continues, so a slow reply pauses less often.
 ## Play through the 3.5 mm jack
 
 The Echo (2nd gen) and the Echo Dot (2nd gen) have a 3.5 mm audio output.
-Connect a speaker or an amplifier to it, and Pinna plays everything there:
+Connect headphones, a speaker or an amplifier to it, and Pinna plays everything there:
 replies, chimes, timer alarms, and music from every source. The Echo Dot
 (5th gen) has no jack.
+
+Before you put on headphones, set the volume to 10, play something, then raise
+it. At volume 100 the jack gets the strongest signal that Pinna can send. How
+loud that is depends on your headphones.
+
+If your speaker has a volume of its own, turn that down first. Set Pinna to
+the highest volume you plan to use, then turn the speaker up until that is as
+loud as you want. After that, change only Pinna's volume.
 
 To choose where the sound plays:
 
@@ -164,14 +172,29 @@ room, isn't measured yet.
 
 ## Volume
 
-The volume runs from 0 to 100 and is applied digitally. 0 is silent, 1 is about
-−60 dB and 100 is about −12 dB. The Echo Dot (2nd gen)'s speaker gets 6 dB
-more, and above 70 also the extra gain of its stock firmware, up to +14.5 dB
-at 100. The 3.5 mm jack gets neither, so set the volume of the speaker you
-connect to it as well. On the Echo Dot (5th gen), the volume follows the steps of Fire OS's
-curve instead, with no extra gain. A
-limiter holds the peaks just under full scale, so loud replies and music
-don't clip.
+The volume runs from 0 to 100 and is applied digitally. 0 is silent. The
+table shows how much Pinna raises or lowers the signal at the other values;
+0 dB leaves it as recorded. How loud that sounds also depends on the speaker
+or the headphones, so the table doesn't compare the outputs:
+
+| Output | Volume 1 | Volume 50 | Volume 100 |
+| --- | --- | --- | --- |
+| Speaker of the Echo Dot (2nd gen) | −54 dB | −26 dB | +8.5 dB |
+| Speaker of the Echo (2nd gen) | −48 dB | −20 dB | 0 dB |
+| 3.5 mm jack of both | −48 dB | −20 dB | 0 dB |
+| Speaker of the Echo Dot (5th gen) | −54 dB | −11 dB | 0 dB |
+
+The Echo Dot (2nd gen)'s speaker gets extra gain above volume 70, as with its stock firmware. The Echo Dot
+(5th gen) follows the volume steps of Fire OS.
+
+A limiter holds the peaks just under full scale, so loud replies and music
+don't clip. On the Echo (2nd gen)'s built-in speaker, a second limiter holds
+the bass under 300 Hz well below full scale, which protects the woofer. At
+high volumes, music with a lot of bass therefore has less of it than at low
+volumes. The jack doesn't have this limiter.
+
+How loud the Echo (2nd gen)'s speaker and the jack get at these values isn't
+measured on a device yet.
 
 **Reply volume** sets how loud the voice lane is: replies and announcements,
 and also the timer alarm and short sounds. It uses the same scale as the
