@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Simon Elsbrock <simon@iodev.org>
+Date: Mon, 28 Dec 2026 12:00:00 +0100
+Subject: [PATCH] ASoC: arm: dts: mediatek: support the TAS2764 of the Echo
+ Dot (5th gen)
+
+Some Echo Dot (5th gen) units carry a TI TAS2764 at 3-003e instead of the
+MAX98396. U-Boot enables the fitted amplifier's node and writes its phandle
+into /sound (mediatek,etdm2-out-audio-codec) and the amp_temp thermal zone.
+Two things kept the TAS2764 from playing. Both were found and measured by
+janarkaldas-source on a C2N6L4 (issue 14), and a third broke the card later:
+
+- dtc gives a node a phandle only when something refers to it, and nothing
+  refers to tas2764@3e. U-Boot wrote 0 and the card never bound the
+  amplifier. Give the node a phandle, as Amazon's tree does for the AK5704.
+
+- The board has no VBAT1S rail (Amazon's NOVBAT = <1>). Amazon's driver then
+  sets BOP_SRC in MODE_CTRL, so that brown-out prevention watches PVDD.
+  Mainline sets it only for the SN012776, and the TAS2764 kept attenuating.
+  With BOP_SRC set, a 1 kHz tone stepped from -30 to -1 dBFS came out 30 dB
+  louder at every step, at -36 to -54 dB THD. Name the SN012776 first, so
+  that the driver sets it. It also loads the SN012776's brown-out presets,
+  whose thresholds of about 7.75 to 8.6 V are under the board's 12.2 V PVDD:
+  they added no attenuation.
+
+- The card's "Reset MAX98396" control reset whatever amplifier was bound as a
+  MAX98396, so on a TAS2764 it took that driver's private data for a
+  max98396_priv, with ALSA's control lock held. alsactl writes the control
+  when it restores the card's saved state at boot. On the same unit that
+  restore left alsactl and amixer stuck in snd_ctl_release. No trace of the
+  crash was reported, so that this is its cause is read from the code. Refuse
+  the reset for any other amplifier, before the I2S output is stopped.
+
+The amplifier's interrupt stays on /sound (woofer_irq-gpios, patch 0238).
+Units with the MAX98396 are not affected: this node stays disabled there.
+---
+ arch/arm/boot/dts/mediatek/cannoli-cheesecake.dtsi | 14 +++++++++++++-
+ sound/soc/mediatek/mt8519/mendocino.c              | 19 +++++++++++++------
+ 2 files changed, 26 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm/boot/dts/mediatek/cannoli-cheesecake.dtsi b/arch/arm/boot/dts/mediatek/cannoli-cheesecake.dtsi
+index 3a336c1..f94d295 100644
+--- a/arch/arm/boot/dts/mediatek/cannoli-cheesecake.dtsi
++++ b/arch/arm/boot/dts/mediatek/cannoli-cheesecake.dtsi
+@@ -881,8 +881,20 @@
+ 		#thermal-sensor-cells = <0>;
+ 	};
+ 	tas2764_1_dac: tas2764@3e {
+-		compatible = "ti,tas2764";
++		/*
++		 * This board feeds the amplifier from PVDD alone (NOVBAT below).
++		 * Amazon's driver then points the brown-out prevention at PVDD;
++		 * mainline's does so only for the SN012776. As a plain TAS2764 it
++		 * watches the missing VBAT1S rail and plays 30 dB too quiet
++		 * (measured on a C2N6L4, issue 14).
++		 */
++		compatible = "ti,sn012776", "ti,tas2764";
+ 		reg = <0x3e>;
++		/*
++		 * Nothing here refers to this node, so dtc would give it no
++		 * phandle, and U-Boot would write 0 into /sound and amp_temp.
++		 */
++		phandle = <0x42>;
+ 		reset-gpio = <&pio 46 GPIO_ACTIVE_HIGH/*0*/>;
+ 		dac-num = <0>;
+                 NOVBAT = <1>;
+diff --git a/sound/soc/mediatek/mt8519/mendocino.c b/sound/soc/mediatek/mt8519/mendocino.c
+index a2b2078..f337749 100644
+--- a/sound/soc/mediatek/mt8519/mendocino.c
++++ b/sound/soc/mediatek/mt8519/mendocino.c
+@@ -450,6 +450,19 @@ static int max98396_reset(struct snd_soc_card *card)
+ 
+ 	dev_info(card->dev, "%s+\n", __func__);
+ 
++	rtd = mendocino_get_rtd(card, "ETDM2_OUT BE");
++	if (rtd == NULL) {
++		dev_info(card->dev, "%s() runtime is NULL\n", __func__);
++		return -ENODEV;
++	}
++
++	/*
++	 * Some units carry a TAS2764, whose private data isn't a max98396_priv.
++	 * alsactl writes this control on every boot when it restores the card.
++	 */
++	if (strncmp(snd_soc_rtd_to_codec(rtd, 0)->name, "max98396", 8))
++		return -ENODEV;
++
+ 	/* Turn Off I2S */
+ 	/* Can continue with error */
+ 	afe = mt8519_afe_pcm_get_info();
+@@ -459,12 +472,6 @@ static int max98396_reset(struct snd_soc_card *card)
+ 			__func__, error);
+ 
+ 	/* Turn off AMP */
+-	rtd = mendocino_get_rtd(card, "ETDM2_OUT BE");
+-	if (rtd == NULL) {
+-		dev_info(card->dev, "%s() runtime is NULL\n", __func__);
+-		return -ENODEV;
+-	}
+-
+ 	error = max98396_reset_platform(snd_soc_rtd_to_codec(rtd, 0)->component, 0);
+ 	if (error)
+ 		dev_err(card->dev, "%s Amp reset error %d\n", __func__, error);
