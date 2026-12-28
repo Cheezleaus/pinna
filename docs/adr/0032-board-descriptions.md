@@ -73,7 +73,9 @@ the fitted one from the device tree; `audio.codec` is the default.
   - Where boards need different code, the description names the driver as
     an enum variant: the ring, the codec's mixer sequences, the Wi-Fi chip.
     A board with a new LED controller adds a variant and its driver, and
-    the compiler finds every place that chooses.
+    the compiler finds every place that chooses. A variant stands for a
+    kernel interface: chips behind the same one share it, as the three
+    ring controllers of the Echo Dot (5th gen) do (ADR 0035).
   - Where boards differ only in files, the description names the files.
     The microphone switch is such a case: Amazon's `gpio-privacy` on the
     MT8516 has a state file and an `enable` file that only closes the
