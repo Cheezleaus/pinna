@@ -3,7 +3,8 @@
 Status: proposed (2026-12-01). Amends ADR 0015 (release builds): the release
 workflow no longer builds the kernel, the binaries and the boot images on
 its runner. Amended 2026-12-02: with Nix, `just` takes the kernels and the
-dashboard from the flake.
+dashboard from the flake. Amended 2026-12-28 by ADR 0052: CI and the release
+workflow build on drvthru, not on nixbuild.net, and need no token.
 
 ## Context
 

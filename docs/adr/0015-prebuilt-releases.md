@@ -4,7 +4,8 @@ Status: proposed (2026-11-15), accepted (2026-11-19): the owner confirmed the
 points that were marked *default*. Amends ADR 0003 (who holds the signing
 key, and which public key a build compiles in) and ADR 0010 (SSH keys are no
 longer baked into release images). Release builds amended by ADR 0040
-(2026-12-01): Nix builds every part but the root on nixbuild.net.
+(2026-12-01): Nix builds every part but the root; and by ADR 0052
+(2026-12-28): on drvthru.
 
 Built (noted 2026-11-17): the key handling, `.github/workflows/release.yml`,
 `PINNA_RELEASE=1`, the checks in `flash-gen2.sh`, the machine id from the
@@ -62,7 +63,7 @@ images also carry the Okay Nabu `.tflite` model (ADR 0013), listed in the same
 
 - On a `v*` tag, `.github/workflows/release.yml` builds the kernel, the
   models, the root and the boot image, with the version from the tag (since
-  ADR 0040, Nix builds all but the root on nixbuild.net). It
+  ADR 0040, Nix builds all but the root; on drvthru since ADR 0052). It
   uploads to a draft GitHub release:
   - `pinna-<version>.root.img`
   - `pinna-boot.img`
