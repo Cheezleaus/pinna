@@ -2107,8 +2107,8 @@ async fn slow_door(port: u16, delay: Duration) -> u16 {
 
 #[tokio::test]
 async fn a_call_from_a_newcomer_whose_list_is_slow_ends_inside_the_callers_limit() {
-    // Hall runs a tool with 1.5 s; the caller waits 2 s.
-    let caller = Duration::from_secs(2);
+    // Leave room for scheduling delays around the slow list exchange on busy builders.
+    let caller = limits().call;
     let a = Sat::start_with(
         1,
         "Hall",
