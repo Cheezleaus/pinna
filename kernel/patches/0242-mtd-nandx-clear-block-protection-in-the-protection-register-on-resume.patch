@@ -1,22 +1,30 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Cheezleaus <373728872+Cheezleaus@users.noreply.github.com>
 Date: Wed, 30 Dec 2026 21:43:28 +0800
-Subject: [PATCH] mtd: nandx: clear block protection in the protection register
- on resume
+Subject: [PATCH] mtd: nandx: restore protection on resume and fail closed on
+ errors
 
 Match probe on resume. The block protection mask (0x7c) belongs to
 A0. Applying it to B0 can clear configuration bits, including the
 buffer mode bit on the W25N04LWZEIG.
 
-Check feature transfers before using their results and compare an
-enabled field with its mask. Return feature errors on resume as we
-already do at probe.
+Check feature transfers down to write_bytes and compare an enabled
+field with its mask. A failed resume can leave the controller without
+its format. Unwind clocks and use pm_runtime_resume_and_get() to keep
+failed acquisitions out of MTD operations and balance the reference.
+Sync has no return channel, so skip it on failure.
+
+Partition discovery can issue reads. Enable runtime PM before MTD
+registration and hold a reference until probe finishes. Balance it
+on failure and avoid disabling clocks twice on removal.
 ---
- drivers/mtd/nandx/core/nand/nand_spi.c | 29 +++++++++++++++++++-------
- 1 file changed, 21 insertions(+), 8 deletions(-)
+ drivers/mtd/nandx/core/nand/nand_spi.c   |  37 +++++--
+ drivers/mtd/nandx/core/nand_base.c       |   5 +-
+ drivers/mtd/nandx/driver/kernel/driver.c | 135 ++++++++++++++---------
+ 3 files changed, 116 insertions(+), 61 deletions(-)
 
 diff --git a/drivers/mtd/nandx/core/nand/nand_spi.c b/drivers/mtd/nandx/core/nand/nand_spi.c
-index fd90619..b7412a6 100644
+index fd90619..4bb4f75 100644
 --- a/drivers/mtd/nandx/core/nand/nand_spi.c
 +++ b/drivers/mtd/nandx/core/nand/nand_spi.c
 @@ -110,10 +110,13 @@ static int nand_spi_set_config(struct nand_base *nand, u8 addr, u8 mask,
@@ -51,15 +59,21 @@ index fd90619..b7412a6 100644
  
  	return (val == configs) ? 0 : -EFAULT;
  }
-@@ -699,6 +706,7 @@ int nand_chip_spi_resume(struct nand_chip *chip)
+@@ -699,17 +706,27 @@ int nand_chip_spi_resume(struct nand_chip *chip)
  	struct nfi *nfi = nand->nfi;
  	struct nfi_format format;
  	u8 mask;
 +	int ret;
  
- 	nfi->resume(nfi);
+-	nfi->resume(nfi);
++	ret = nfi->resume(nfi);
++	if (ret)
++		return ret;
  
-@@ -706,10 +714,15 @@ int nand_chip_spi_resume(struct nand_chip *chip)
+-	nand->reset(nand);
++	ret = nand->reset(nand);
++	if (ret)
++		return ret;
  
  	mask = GENMASK(dev->feature.protect.bp_end_bit,
  		       dev->feature.protect.bp_start_bit);
@@ -79,3 +93,307 @@ index fd90619..b7412a6 100644
  
  	format.page_size = nand->dev->page_size;
  	format.spare_size = nand->dev->spare_size;
+diff --git a/drivers/mtd/nandx/core/nand_base.c b/drivers/mtd/nandx/core/nand_base.c
+index 68c7035..83a1de2 100644
+--- a/drivers/mtd/nandx/core/nand_base.c
++++ b/drivers/mtd/nandx/core/nand_base.c
+@@ -65,12 +65,15 @@ static int nand_base_set_feature(struct nand_base *nand, u8 addr,
+ {
+ 	struct nfi *nfi = nand->nfi;
+ 	struct nand_device *dev = nand->dev;
++	int ret;
+ 
+ 	nfi->reset(nfi);
+ 	nfi->send_cmd(nfi, dev->cmds->set_feature);
+ 	nfi->send_addr(nfi, addr, 0, 1, 0);
+ 
+-	nfi->write_bytes(nfi, param, count);
++	ret = nfi->write_bytes(nfi, param, count);
++	if (ret)
++		return ret;
+ 
+ 	return nfi->wait_ready(nfi, NAND_WAIT_BUSY,
+ 			       dev->array_timing->tFEAT);
+diff --git a/drivers/mtd/nandx/driver/kernel/driver.c b/drivers/mtd/nandx/driver/kernel/driver.c
+index 153ff72..fa6c814 100644
+--- a/drivers/mtd/nandx/driver/kernel/driver.c
++++ b/drivers/mtd/nandx/driver/kernel/driver.c
+@@ -55,13 +55,17 @@ struct nandx_nfc {
+ static struct nandx_worn_bad_test g_worn_bad_test = {0};
+ #endif
+ 
+-static void nandx_get_device(struct mtd_info *mtd)
++static int nandx_get_device(struct mtd_info *mtd)
+ {
+ 	struct nandx_nfc *nfc = (struct nandx_nfc *)mtd->priv;
++	int ret;
+ 
+-	pm_runtime_get_sync(mtd->dev.parent);
++	ret = pm_runtime_resume_and_get(mtd->dev.parent);
++	if (ret < 0)
++		return ret;
+ 
+ 	mutex_lock(&nfc->lock);
++	return 0;
+ }
+ 
+ static void nandx_release_device(struct mtd_info *mtd)
+@@ -209,12 +213,13 @@ static void nandx_disable_clk(struct nandx_clk *clk)
+ #else
+ 	clk_disable_unprepare(clk->nfi1x_clk_sel);
+ #endif
+-	clk_disable_unprepare(clk->nfi_clk);
+-	clk_disable_unprepare(clk->nfi_hclk);
+-	clk_disable_unprepare(clk->ecc_clk);
+-	if (nand_types_support() &  BIT(NAND_SPI))
+-		clk_disable_unprepare(clk->snfi_clk);
++	if (nand_types_support() & BIT(NAND_SPI)) {
+ 		clk_disable_unprepare(clk->snfi_clk_sel);
++		clk_disable_unprepare(clk->snfi_clk);
++	}
++	clk_disable_unprepare(clk->ecc_clk);
++	clk_disable_unprepare(clk->nfi_hclk);
++	clk_disable_unprepare(clk->nfi_clk);
+ }
+ 
+ #ifdef CONFIG_MTD_NAND_MTK_WORN_BAD
+@@ -468,7 +473,9 @@ static int nand_read(struct mtd_info *mtd, loff_t from, size_t len,
+ {
+ 	int ret;
+ 
+-	nandx_get_device(mtd);
++	ret = nandx_get_device(mtd);
++	if (ret)
++		return ret;
+ 	ret = nand_operation(mtd, from, len, retlen, buf, NULL, true);
+ 	if (ret >= mtd->bitflip_threshold)
+ 		pr_err("read from: 0x%llx, len: %d, bitflips: %d exceed threshold %d\n",
+@@ -482,7 +489,9 @@ static int nand_write(struct mtd_info *mtd, loff_t to, size_t len,
+ {
+ 	int ret;
+ 
+-	nandx_get_device(mtd);
++	ret = nandx_get_device(mtd);
++	if (ret)
++		return ret;
+ 	ret = nand_operation(mtd, to, len, retlen, (uint8_t *)buf,
+ 			     NULL, false);
+ 	nandx_release_device(mtd);
+@@ -499,7 +508,9 @@ int nand_read_oob(struct mtd_info *mtd, loff_t from,
+ 	if (data_buf)
+ 		return nand_read(mtd, from, ops->len, &ops->retlen, ops->datbuf);
+ 
+-	nandx_get_device(mtd);
++	ret = nandx_get_device(mtd);
++	if (ret)
++		return ret;
+ 	ret = nand_operation(mtd, from, ops->ooblen, &retlen, NULL,
+ 			     ops->oobbuf, true);
+ 	nandx_release_device(mtd);
+@@ -516,21 +527,21 @@ int nand_write_oob(struct mtd_info *mtd, loff_t to,
+ 	if (data_buf)
+ 		return nand_write(mtd, to, ops->len, &ops->retlen, ops->datbuf);
+ 
+-	nandx_get_device(mtd);
++	ret = nandx_get_device(mtd);
++	if (ret)
++		return ret;
+ 	ret = nand_operation(mtd, to, ops->ooblen, &retlen, NULL,
+ 			     ops->oobbuf, false);
+ 	nandx_release_device(mtd);
+ 	return ret;
+ }
+ 
+-static int nand_erase(struct mtd_info *mtd, struct erase_info *instr)
++static int nand_erase_locked(struct mtd_info *mtd, struct erase_info *instr)
+ {
+ 	struct nandx_nfc *nfc;
+ 	u32 block_size;
+ 	int ret = 0;
+ 
+-	nandx_get_device(mtd);
+-
+ 	nfc = (struct nandx_nfc *)mtd->priv;
+ 	block_size = nfc->info.block_size;
+ 
+@@ -557,23 +568,30 @@ static int nand_erase(struct mtd_info *mtd, struct erase_info *instr)
+ 	}
+ 
+ erase_exit:
+-	/* Do mtd call back function */
+-//	if (!ret)
+-//		mtd_erase_callback(instr);
++	return ret;
++}
+ 
+-	nandx_release_device(mtd);
++static int nand_erase(struct mtd_info *mtd, struct erase_info *instr)
++{
++	int ret;
+ 
++	ret = nandx_get_device(mtd);
++	if (ret)
++		return ret;
++	ret = nand_erase_locked(mtd, instr);
++	nandx_release_device(mtd);
+ 	return ret;
+ }
+ 
+-
+ int nand_is_bad(struct mtd_info *mtd, loff_t ofs)
+ {
+ 	struct nandx_nfc *nfc;
+ 	int ret;
+ 
+ 	nfc = (struct nandx_nfc *)mtd->priv;
+-	nandx_get_device(mtd);
++	ret = nandx_get_device(mtd);
++	if (ret)
++		return ret;
+ 
+ 	ret = bbt_is_bad(&nfc->info, ofs);
+ 	nandx_release_device(mtd);
+@@ -587,7 +605,9 @@ int nand_mark_bad(struct mtd_info *mtd, loff_t ofs)
+ 	int ret;
+ 
+ 	nfc = (struct nandx_nfc *)mtd->priv;
+-	nandx_get_device(mtd);
++	ret = nandx_get_device(mtd);
++	if (ret)
++		return ret;
+ 	pr_info("%s, %d\n", __func__, __LINE__);
+ 	ret = bbt_mark_bad(&nfc->info, ofs);
+ 
+@@ -602,37 +622,37 @@ static int nand_block_unmarkbad(struct mtd_info *mtd, loff_t ofs)
+ 	struct erase_info einfo;
+ 	int ret;
+ 
+-	/* If not bad, return success and do nothing */
+-	ret = nand_is_bad(mtd, ofs);
+-	if (!ret)
+-		return 0;
++	/* Keep the BBT update, erase and any rollback under one PM reference. */
++	ret = nandx_get_device(mtd);
++	if (ret)
++		return ret;
++	ret = bbt_is_bad(&nfc->info, ofs);
++	if (ret <= 0)
++		goto out;
+ 
+-	/* Unmark bad in BBT */
+ 	ret = nand_unmarkbad_bbt(&nfc->info, ofs);
+ 	if (ret)
+-		return 0;
++		goto out;
+ 
+-	/* Erase block to clear bad block mark in OOB area */
+ 	memset(&einfo, 0, sizeof(einfo));
+ 	einfo.addr = ofs;
+ 	einfo.len = mtd->erasesize;
+-	ret = nand_erase(mtd, &einfo);
+-
+-	/* If it's bad block, updata bbt*/
+-	if (ret) {
++	ret = nand_erase_locked(mtd, &einfo);
++	if (ret)
+ 		bbt_mark_bad(&nfc->info, ofs);
+-		return ret;
+-	}
+-
+-	if (!ret)
++	else
+ 		mtd->ecc_stats.badblocks--;
+-
++out:
++	nandx_release_device(mtd);
+ 	return ret;
+ }
+ 
+ void nand_sync(struct mtd_info *mtd)
+ {
+-	nandx_get_device(mtd);
++	/* MTD's sync callback cannot return an error. */
++	if (nandx_get_device(mtd))
++		return;
++
+ 	nandx_sync();
+ 	nandx_release_device(mtd);
+ }
+@@ -1029,33 +1049,41 @@ static int nand_probe(struct platform_device *pdev)
+ 	platform_set_drvdata(pdev, mtd);
+ 	mtd->priv = nfc;
+ 
++	/* Partition discovery can call back into MTD during registration. */
++	ret = pm_runtime_set_active(&pdev->dev);
++	if (ret)
++		goto release_mtd;
++
++	pm_runtime_get_noresume(&pdev->dev);
++	pm_runtime_set_autosuspend_delay(&pdev->dev, 50);
++	pm_runtime_use_autosuspend(&pdev->dev);
++	pm_runtime_enable(&pdev->dev);
++
+ 	ret = mtd_device_parse_register(mtd, part_types, NULL, NULL, 0);
+ 	if (ret) {
+ 		pr_info("mtd parse partition error! ret:%d\n", ret);
+-		mtd_device_unregister(mtd);
+-		goto release_mtd;
++		goto unregister_mtd;
+ 	}
+ 
+-	/* Add device attribute groups */
+ 	ret = sysfs_create_group(&pdev->dev.kobj, &mtk_nand_attr_group);
+ 	if (ret) {
+ 		pr_info("failed to create attribute group\n");
+-		goto release_mtd;
++		goto unregister_mtd;
+ 	}
+ 
+ 	get_bbt_goodblocks_num(&nfc->info);
+-
+-	pm_runtime_set_active(&pdev->dev);
+-	pm_runtime_set_autosuspend_delay(&pdev->dev, 50);
+-	pm_runtime_use_autosuspend(&pdev->dev);
+-	pm_runtime_enable(&pdev->dev);
+-
++	pm_runtime_mark_last_busy(&pdev->dev);
++	pm_runtime_put_autosuspend(&pdev->dev);
+ 	return 0;
+ 
++unregister_mtd:
++	mtd_device_unregister(mtd);
++	pm_runtime_disable(&pdev->dev);
++	pm_runtime_put_noidle(&pdev->dev);
++	pm_runtime_set_suspended(&pdev->dev);
+ release_mtd:
+ 	mem_free(mtd);
+ disable_clk:
+-	pm_runtime_disable(&pdev->dev);
+ #ifndef CONFIG_MTK_NAND_FPGA
+ 	nandx_disable_clk(&nfc->clk);
+ #endif
+@@ -1073,9 +1101,13 @@ static void nand_remove(struct platform_device *pdev)
+ 	struct mtd_info *mtd = platform_get_drvdata(pdev);
+ 	struct nandx_nfc *nfc;
+ 
++	sysfs_remove_group(&pdev->dev.kobj, &mtk_nand_attr_group);
+ 	mtd_device_unregister(mtd);
++	pm_runtime_disable(&pdev->dev);
+ 	nfc = (struct nandx_nfc *)mtd->priv;
+-	nandx_disable_clk(&nfc->clk);
++	if (!pm_runtime_status_suspended(&pdev->dev))
++		nandx_disable_clk(&nfc->clk);
++	pm_runtime_set_suspended(&pdev->dev);
+ 
+ 	mem_free(nfc->res);
+ 	mem_free(nfc);
+@@ -1108,6 +1140,9 @@ static int nandx_runtime_resume(struct device *dev)
+ 		return ret;
+ 
+ 	ret = nandx_resume();
++	if (ret)
++		nandx_disable_clk(&nfc->clk);
++
+ 	return ret;
+ }
+ #endif
