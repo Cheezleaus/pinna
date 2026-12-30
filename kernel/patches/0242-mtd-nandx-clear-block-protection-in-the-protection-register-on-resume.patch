@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cheezleaus <373728872+Cheezleaus@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 21:43:28 +0800
+Subject: [PATCH] mtd: nandx: clear block protection in the protection register
+ on resume
+
+Match probe on resume. The block protection mask (0x7c) belongs to
+A0. Applying it to B0 can clear configuration bits, including the
+buffer mode bit on the W25N04LWZEIG.
+
+Check feature transfers before using their results and compare an
+enabled field with its mask. Return feature errors on resume as we
+already do at probe.
+---
+ drivers/mtd/nandx/core/nand/nand_spi.c | 29 +++++++++++++++++++-------
+ 1 file changed, 21 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/mtd/nandx/core/nand/nand_spi.c b/drivers/mtd/nandx/core/nand/nand_spi.c
+index fd90619..b7412a6 100644
+--- a/drivers/mtd/nandx/core/nand/nand_spi.c
++++ b/drivers/mtd/nandx/core/nand/nand_spi.c
+@@ -110,10 +110,13 @@ static int nand_spi_set_config(struct nand_base *nand, u8 addr, u8 mask,
+ 			       bool en)
+ {
+ 	u8 val = 0, configs = 0;
++	int ret;
+ 
+-	nand->get_feature(nand, addr, &configs, 1);
++	ret = nand->get_feature(nand, addr, &configs, 1);
++	if (ret)
++		return ret;
+ 
+-	if ((configs & mask) == en)
++	if ((configs & mask) == (en ? mask : 0))
+ 		return 0;
+ 
+ 	if (en)
+@@ -121,9 +124,13 @@ static int nand_spi_set_config(struct nand_base *nand, u8 addr, u8 mask,
+ 	else
+ 		configs &= ~mask;
+ 
+-	nand->set_feature(nand, addr, &configs, 1);
++	ret = nand->set_feature(nand, addr, &configs, 1);
++	if (ret)
++		return ret;
+ 
+-	nand->get_feature(nand, addr, &val, 1);
++	ret = nand->get_feature(nand, addr, &val, 1);
++	if (ret)
++		return ret;
+ 
+ 	return (val == configs) ? 0 : -EFAULT;
+ }
+@@ -699,6 +706,7 @@ int nand_chip_spi_resume(struct nand_chip *chip)
+ 	struct nfi *nfi = nand->nfi;
+ 	struct nfi_format format;
+ 	u8 mask;
++	int ret;
+ 
+ 	nfi->resume(nfi);
+ 
+@@ -706,10 +714,15 @@ int nand_chip_spi_resume(struct nand_chip *chip)
+ 
+ 	mask = GENMASK(dev->feature.protect.bp_end_bit,
+ 		       dev->feature.protect.bp_start_bit);
+-	nand_spi_set_config(nand, dev->feature.config.addr, mask, false);
+-	mask =  BIT(dev->feature.config.ecc_en_bit);
+-	nand_spi_set_config(nand, dev->feature.config.addr, mask,
+-			    spi->ondie_ecc);
++	ret = nand_spi_set_config(nand, dev->feature.protect.addr, mask, false);
++	if (ret)
++		return ret;
++
++	mask = BIT(dev->feature.config.ecc_en_bit);
++	ret = nand_spi_set_config(nand, dev->feature.config.addr, mask,
++				  spi->ondie_ecc);
++	if (ret)
++		return ret;
+ 
+ 	format.page_size = nand->dev->page_size;
+ 	format.spare_size = nand->dev->spare_size;
