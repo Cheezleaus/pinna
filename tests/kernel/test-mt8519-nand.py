@@ -22,22 +22,26 @@ STUBS = r"""
 
 typedef uint8_t u8;
 typedef uint64_t u64;
+typedef unsigned int u32;
 #define BIT(n) (1U << (n))
 #define GENMASK(h, l) (BIT((h) + 1) - BIT(l))
 struct nand_device {
     u64 id;
     int id_len, page_size, spare_size;
     struct { int ecc_req; } *endurance;
-    struct { int set_feature; } *cmds;
-    struct { int tFEAT; } *array_timing;
+    struct { int set_feature, get_feature, reset; } *cmds;
+    struct { int tFEAT, tRST; } *array_timing;
+    struct { u8 array_busy, write_protect, program_fail, erase_fail; } *status;
 };
 struct nfi_format { int page_size, spare_size, ecc_req; };
 struct nfi {
     int (*resume)(struct nfi *);
     int (*set_format)(struct nfi *, struct nfi_format *);
-    void (*reset)(struct nfi *);
-    void (*send_cmd)(struct nfi *, int);
-    void (*send_addr)(struct nfi *, u8, int, int, int);
+    int (*reset)(struct nfi *);
+    int (*send_cmd)(struct nfi *, short);
+    int (*send_addr)(struct nfi *, int, int, int, int);
+    int (*trigger)(struct nfi *);
+    int (*read_bytes)(struct nfi *, u8 *, int);
     int (*write_bytes)(struct nfi *, u8 *, int);
     int (*wait_ready)(struct nfi *, int, int);
 };
@@ -46,43 +50,75 @@ struct device_spi {
     struct {
         struct { u8 addr, bp_start_bit, bp_end_bit; } protect;
         struct { u8 addr, ecc_en_bit; } config;
+        struct { u8 addr; } status;
     } feature;
+    struct { int write_enable; } *extend_cmds;
 };
 struct nand_base {
     struct nfi *nfi;
     int (*reset)(struct nand_base *);
-    void (*write_enable)(struct nand_base *);
+    int (*write_enable)(struct nand_base *);
     struct nand_device *dev;
     int (*get_feature)(struct nand_base *, u8, u8 *, int);
     int (*set_feature)(struct nand_base *, u8, u8 *, int);
+    int (*read_status)(struct nand_base *);
+    int (*program_data)(struct nand_base *, int, int, u8 *, u8 *);
+    int (*program_page)(struct nand_base *, int);
+    int (*erase_block)(struct nand_base *, int);
+    void (*addressing)(struct nand_base *, int *, int *);
 };
 struct nand_chip { struct nand_base *nand; };
 struct nand_spi { bool ondie_ecc; struct nand_base *parent; };
 static struct nand_spi spi_state;
 #define base_to_spi(n) (&spi_state)
 #define NAND_WAIT_BUSY 1
-#define nand_spi_set_op_mode(n, mode) ((void)0)
+#define SNFI_MAC_MODE 0
+#define READY_TIMEOUT 4
+static u64 tick;
+static u64 get_current_time_us(void) { return tick++; }
+static int nand_spi_set_op_mode(struct nand_base *n, u8 mode) { return 0; }
 #define device_to_spi(d) ((struct device_spi *)(d))
 
 static u8 reg[256];
 static int reads, writes, fail_read, fail_write, lose_buf;
-static int get(struct nand_base *n, u8 addr, u8 *val, int count)
+enum { RESET = 0xff, GET = 0x0f, SET = 0x1f, WREN = 0x06, STATUS = 0xc0 };
+static int waits, formats, format_error, wait_error;
+static int reset_error, cmd_error, trigger_error, reset_wait_error;
+static int triggers, reset_waits, polls, fail_poll, busy_polls;
+static int poll_error = -EIO;
+static int cmd, address;
+static int restore(struct nfi *n) { return 0; }
+static int reset_nfi(struct nfi *n) { return reset_error; }
+static int command(struct nfi *n, short op) { cmd = op; return cmd_error; }
+static int send_addr(struct nfi *n, int addr, int a, int b, int c)
 {
+    address = addr;
+    return 0;
+}
+static int trigger(struct nfi *n)
+{
+    triggers++;
+    return trigger_error;
+}
+static int read_bytes(struct nfi *n, u8 *val, int count)
+{
+    assert(cmd == GET && count == 1);
+    if (address == STATUS) {
+        if (++polls == fail_poll) {
+            /* Even a plausible ready byte is invalid on transfer failure. */
+            *val = 0;
+            return poll_error;
+        }
+        *val = reg[STATUS] | (polls <= busy_polls ? BIT(0) : 0);
+        return 0;
+    }
     if (++reads == fail_read)
         return -EIO;
     if (reads == lose_buf)
         reg[0xb0] &= ~BIT(3);
-    *val = reg[addr];
+    *val = reg[address];
     return 0;
 }
-static int waits, formats, format_error, wait_error;
-static u8 address;
-static int restore(struct nfi *n) { return 0; }
-static int reset(struct nand_base *n) { return 0; }
-static void enable(struct nand_base *n) {}
-static void reset_nfi(struct nfi *n) {}
-static void command(struct nfi *n, int cmd) {}
-static void send_addr(struct nfi *n, u8 addr, int a, int b, int c) { address = addr; }
 static int write_bytes(struct nfi *n, u8 *val, int count)
 {
     if (++writes == fail_write)
@@ -92,6 +128,13 @@ static int write_bytes(struct nfi *n, u8 *val, int count)
 }
 static int wait_ready(struct nfi *n, int type, int timeout)
 {
+    if (cmd == RESET) {
+        reset_waits++;
+        return reset_wait_error;
+    }
+    if (cmd == GET)
+        return 0;
+    assert(cmd == SET);
     waits++;
     return wait_error;
 }
@@ -103,7 +146,6 @@ static int set_format(struct nfi *n, struct nfi_format *fmt)
 """
 
 MTD = r"""
-typedef unsigned int u32;
 typedef long long loff_t;
 struct device { struct device *parent; void *data; };
 struct mtd_info {
@@ -122,6 +164,14 @@ struct nandx_nfc { int lock, clk; struct { u32 block_size; } info; };
 #define dev_get_drvdata(dev) ((dev)->data)
 static int refs, clocks, locks, io, busy, active, clock_error;
 static struct nand_chip chip;
+struct nand_ops { int row, col, status; u8 *data, *oob; };
+#define ENANDWRITE 1003
+#define min_t(t, a, b) ((a) < (b) ? (a) : (b))
+#define nand_chip_erase_prepare(...) ((void)0)
+static void addressing(struct nand_base *n, int *row, int *col) {}
+static int program_data(struct nand_base *n, int row, int col, u8 *data, u8 *oob) { return 0; }
+static int completed;
+static int complete(struct nand_base *n, int row) { completed++; return 0; }
 static int nandx_resume(void) { return nand_chip_spi_resume(&chip); }
 static int nandx_enable_clk(int *clk)
 {
@@ -180,11 +230,21 @@ int main(void)
 {
     struct device_spi part = {
         .dev = { .id = 0x23baef, .id_len = 3 }, /* W25N04KW */
-        .feature = { {0xa0, 2, 6}, {0xb0, 4} }
+        .feature = { {0xa0, 2, 6}, {0xb0, 4}, {STATUS} }
     };
-    struct nfi nfi = { restore, set_format, reset_nfi, command, send_addr, write_bytes, wait_ready };
-    struct nand_base parent = { .set_feature = nand_base_set_feature };
-    struct nand_base nand = { &nfi, reset, enable, &part.dev, get, nand_spi_set_feature };
+    struct nfi nfi = { restore, set_format, reset_nfi, command, send_addr,
+                       trigger, read_bytes, write_bytes, wait_ready };
+    struct nand_base parent = {
+        .reset = nand_base_reset, .get_feature = nand_base_get_feature,
+        .set_feature = nand_base_set_feature
+    };
+    struct nand_base nand = {
+        .nfi = &nfi, .dev = &part.dev, .reset = nand_spi_reset,
+        .write_enable = nand_spi_write_enable, .read_status = nand_spi_read_status,
+        .get_feature = nand_spi_get_feature, .set_feature = nand_spi_set_feature,
+        .addressing = addressing, .program_data = program_data,
+        .program_page = complete, .erase_block = complete
+    };
     struct nandx_nfc nfc = { .info.block_size = 4096 };
     struct mtd_info mtd = { .priv = &nfc };
     struct device device = { .data = &mtd };
@@ -195,11 +255,50 @@ int main(void)
     int attempts;
 
     part.dev.endurance = &(typeof(*part.dev.endurance)){0};
-    part.dev.cmds = &(typeof(*part.dev.cmds)){0};
+    part.dev.cmds = &(typeof(*part.dev.cmds)){SET, GET, RESET};
+    part.extend_cmds = &(typeof(*part.extend_cmds)){WREN};
+    part.dev.status = &(typeof(*part.dev.status)){BIT(0), BIT(1), BIT(3), BIT(2)};
+    reg[STATUS] = BIT(1);
     part.dev.array_timing = &(typeof(*part.dev.array_timing)){0};
     spi_state.parent = &parent;
     chip.nand = &nand;
     mtd.dev.parent = &device;
+
+    /* Stop at the failing reset step, before configuration or MTD I/O. */
+    trigger_error = -ETIMEDOUT;
+    FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -ETIMEDOUT);
+    CHECK(triggers == 1 && !reset_waits && !polls);
+    trigger_error = 0;
+    reset_error = -EAGAIN;
+    FAILED(nand_read(&mtd, 0, sizeof(buf), &len, buf), -EAGAIN);
+    reset_error = 0;
+    cmd_error = -EIO;
+    FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -EIO);
+    CHECK(triggers == 1 && !reset_waits && !polls);
+    cmd_error = 0;
+    reset_wait_error = -EBUSY;
+    FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -EBUSY);
+    CHECK(reset_waits == 1 && !polls);
+    reset_wait_error = 0;
+
+    /* Fail the first status read, then the read after one busy sample. */
+    fail_poll = 1;
+    FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -EIO);
+    CHECK(polls == 1 && !reads && !writes && !formats);
+    busy_polls = 2;
+    fail_poll = 3;
+    FAILED(nand_read(&mtd, 0, sizeof(buf), &len, buf), -EIO);
+    CHECK(polls == 3 && !reads && !writes && !formats);
+    busy_polls = polls + 10;
+    FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -EBUSY);
+    busy_polls = polls + 1;
+    CHECK(!nand_spi_reset(&nand) && polls == busy_polls + 1);
+
+    /* A write-enable status error must stop the feature write too. */
+    reg[0xa0] = 0x7c;
+    fail_poll = polls + 2;
+    FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -EIO);
+    CHECK(polls == fail_poll && !writes && !formats);
 
     /* A failed feature transfer must reach MTD without waiting or formatting. */
     reg[0xa0] = 0x7c;
@@ -238,6 +337,27 @@ int main(void)
     CHECK(!nand_read(&mtd, 0, sizeof(buf), &len, buf));
     CHECK(io == 2 && formats == attempts + 1 && clocks == 1 && !refs && !locks && busy == 2);
     nandx_disable_clk(&nfc.clk);
+
+    /* Preserve transport errors before decoding write protection or fail bits. */
+    struct nand_ops op = {0};
+    fail_poll = polls + 1;
+    CHECK(nand_chip_write_page(&chip, &op, 1) == -EIO && !completed);
+    fail_poll = polls + 1;
+    CHECK(nand_chip_erase_block(&chip, &op, 1) == -EIO && !completed);
+    /* -EINTR has both failure bits set if mistaken for a status byte. */
+    poll_error = -EINTR;
+    fail_poll = polls + 2;
+    CHECK(nand_chip_write_page(&chip, &op, 1) == -EINTR && completed == 1);
+    fail_poll = polls + 2;
+    CHECK(nand_chip_erase_block(&chip, &op, 1) == -EINTR && completed == 2);
+    poll_error = -EIO;
+    reg[STATUS] = 0;
+    CHECK(nand_chip_write_page(&chip, &op, 1) == -ENANDWP && completed == 2);
+    reg[STATUS] = BIT(1) | BIT(3);
+    CHECK(nand_chip_write_page(&chip, &op, 1) == -ENANDWRITE);
+    reg[STATUS] = BIT(1) | BIT(2);
+    CHECK(nand_chip_erase_block(&chip, &op, 1) == -ENANDERASE);
+    reg[STATUS] = BIT(1);
 
     /* A0 protection comes off, B0 retains unrelated bits including BUF. */
     reg[0xa0] = 0xff;
@@ -306,15 +426,25 @@ def main():
         pos = text.index(signature)
         return text[pos:text.index("\n}", pos) + 2] + "\n"
 
-    transfer = function(base, "static int nand_base_set_feature(")
+    transfer = function(base, "static int nand_base_reset(")
+    transfer += function(base, "static int nand_base_get_feature(")
+    transfer += function(base, "static int nand_base_set_feature(")
+    transfer += function(source, "static int nand_spi_read_status(")
+    transfer += function(source, "static int nand_spi_wait_ready(")
+    transfer += function(source, "static int nand_spi_reset(")
+    transfer += function(source, "static int nand_spi_write_enable(")
+    transfer += function(source, "static int nand_spi_get_feature(")
     transfer += function(source, "static int nand_spi_set_feature(")
     resume = function(source, "int nand_chip_spi_resume(")
+    chip = (core / "nand_chip.c").read_text()
+    operations = function(chip, "static int nand_chip_write_page(")
+    operations += function(chip, "static int nand_chip_erase_block(")
     pm = function(driver, "static int nandx_runtime_resume(")
     start = driver.rindex("static ", 0, driver.index("nandx_get_device("))
     pm += driver[start:driver.index("#ifndef CONFIG_MTK_NAND_FPGA", start)]
     start = driver.index("static int nand_read(")
     callbacks = driver[start:driver.index("static struct mtd_info *mtd_info_create", start)]
-    program = STUBS + pack + helpers + probe + transfer + resume + MTD + pm + callbacks + CASES
+    program = STUBS + pack + helpers + probe + transfer + resume + MTD + operations + pm + callbacks + CASES
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp) / "nand"
         subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", exe],
@@ -331,7 +461,7 @@ def main():
     geometry = [field.strip() for field in entry[2].split(",")]
     if geometry != "3 0 3 3 1 1 1 2048 KB(256) KB(4) 256 1".split():
         raise SystemExit("Wrong W25N04LWZEIG geometry")
-    print("ok: NANDX protection, Winbond buffer mode, geometry and MTD resume failure handling")
+    print("ok: NANDX reset, status, protection, Winbond buffer mode, geometry and MTD resume errors")
 
 
 if __name__ == "__main__":
