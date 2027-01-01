@@ -428,12 +428,36 @@ fn feed_detector(
     d.push_with(frame, on_block)
 }
 
+/// I2C binding can finish after pinnad starts. Only the capture task waits.
+/// Ambiguous or unknown bindings must never select a default channel map.
+async fn configure_capture_adc(
+    capture: &mut CaptureConfig,
+    mut detect: impl FnMut() -> Option<CaptureAdc>,
+) {
+    let adc = if let Some(adc) = detect() {
+        adc
+    } else {
+        tracing::warn!("Waiting for a unique MT8519 microphone ADC binding");
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if let Some(adc) = detect() {
+                break adc;
+            }
+        }
+    };
+    capture.ak5704 = adc == CaptureAdc::Ak5704;
+    capture.format.mic_lanes = adc.mic_lanes().to_vec();
+    if let Some(raw) = &mut capture.raw_fallback {
+        raw.format.mic_lanes = adc.mic_lanes().to_vec();
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each is one input of the capture task"
 )]
 async fn capture_loop(
-    (capture, mut gain): (CaptureConfig, CaptureGain),
+    (board, mut capture, mut gain): (&'static Board, CaptureConfig, CaptureGain),
     people: Arc<people::People>,
     mut detector: Option<pinna_wakeword::Detector>,
     speaker: Option<Arc<Speaker>>,
@@ -444,6 +468,28 @@ async fn capture_loop(
     // The words' phrases, for the debugging timeline: the detector knows ids.
     catalogue: Arc<Catalogue>,
 ) {
+    // The newest set of wake words applied (ADR 0013).
+    let mut generation = 0u64;
+    let mut update_keywords =
+        |detector: &mut Option<pinna_wakeword::Detector>,
+         keywords: &mut mpsc::UnboundedReceiver<KeywordSet>| {
+            while let Ok(set) = keywords.try_recv() {
+                if let Some(d) = detector.as_mut()
+                    && set.generation > generation
+                {
+                    generation = set.generation;
+                    d.set_keywords(set.keywords);
+                }
+            }
+        };
+    if board.soc == Soc::Mt8519 && capture.backend.echo_dot_mixer() {
+        configure_capture_adc(&mut capture, || {
+            // Keep consuming keyword changes while the ADC is unavailable.
+            update_keywords(&mut detector, &mut keywords);
+            adc::detect()
+        })
+        .await;
+    }
     let mut stream = match start_capture(capture).await {
         Ok(s) => s,
         Err(e) => {
@@ -491,21 +537,12 @@ async fn capture_loop(
     let mut peak_level = 0.0f32;
     let mut peak_gain = 0.0f32;
     let mut peak_at = std::time::Instant::now();
-    // The newest set of wake words applied (ADR 0013).
-    let mut generation = 0u64;
     let mut detected_at: Option<std::time::Instant> = None;
     // Each wake word's level before the gain (ADR 0026).
     let mut levels = WakeLevel::default();
     while let Some(mut frame) = stream.recv().await {
         // Newly chosen wake words, loaded outside this task.
-        while let Ok(set) = keywords.try_recv() {
-            if let Some(d) = detector.as_mut()
-                && set.generation > generation
-            {
-                generation = set.generation;
-                d.set_keywords(set.keywords);
-            }
-        }
+        update_keywords(&mut detector, &mut keywords);
         if let Some(d) = detector.as_mut() {
             let t = f32::from_bits(shared.threshold.load(Ordering::Relaxed));
             if t > 0.0 && t != d.threshold() {
@@ -1095,25 +1132,7 @@ async fn main() -> Result<()> {
 
     // Microphone + wake word. Words chosen later reach the detector here.
     let mut keyword_tx = None;
-    let capture_adc =
-        if hw.soc == Soc::Mt8519 && backend.as_ref().is_some_and(Backend::echo_dot_mixer) {
-            adc::detect()
-        } else {
-            None
-        };
-
-    let capture_backend = backend.filter(|b| {
-        if hw.soc == Soc::Mt8519 && b.echo_dot_mixer() && capture_adc.is_none() {
-            tracing::error!(
-                "Microphones disabled because the MT8519 capture ADC could not be identified"
-            );
-            false
-        } else {
-            true
-        }
-    });
-
-    if let Some(b) = capture_backend {
+    if let Some(b) = backend {
         let detector = if cfg.wake.enabled {
             let wc = pinna_wakeword::WakeConfig {
                 threshold: initial.wake_threshold(),
@@ -1150,8 +1169,7 @@ async fn main() -> Result<()> {
         let mut capture = CaptureConfig::new(b.clone());
         capture.alsa_device = hw.audio.capture.device.into();
         capture.codec = codec;
-        capture.ak5704 = capture_adc == Some(CaptureAdc::Ak5704);
-        capture.format = capture_format(hw, capture_adc)?;
+        capture.format = capture_format(hw, None)?;
         capture.pw_target = cfg.audio.capture_target.clone();
         // Where PipeWire's stream is missing, and without PipeWire, pinnad
         // mixes the board's microphones itself (ADR 0004).
@@ -1165,7 +1183,7 @@ async fn main() -> Result<()> {
             .filter(|_| cfg.audio.capture_target.is_none())
             .map(|target| pinna_audio::capture::RawFallback {
                 target: target.to_owned(),
-                format: raw_lanes_format(hw, capture_adc),
+                format: raw_lanes_format(hw, None),
                 after: std::time::Duration::from_secs(1),
                 retry_after: std::time::Duration::from_secs(60),
             });
@@ -1174,7 +1192,7 @@ async fn main() -> Result<()> {
             keyword_tx = Some(tx);
         }
         tokio::spawn(capture_loop(
-            (capture, gain),
+            (hw, capture, gain),
             people.clone(),
             detector,
             speaker.clone(),
@@ -1699,6 +1717,54 @@ mod tests {
             args.join(" "),
             "--raw --rate 16000 --channels 6 --format s24 --target dot_mics -"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_adc_binding_configures_capture_and_raw_fallback() {
+        use std::os::unix::fs::symlink;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let board = Model::EchoDot5.board();
+        let mut capture = CaptureConfig::new(Backend::EchoDotPipeWire);
+        capture.format = capture_format(board, None).unwrap();
+        capture.raw_fallback = Some(pinna_audio::capture::RawFallback {
+            target: "dot_mics".into(),
+            format: raw_lanes_format(board, None),
+            after: Duration::from_secs(1),
+            retry_after: Duration::from_secs(60),
+        });
+        let ak = root.path().join("4-0010");
+        let ti = root.path().join("4-004c");
+        std::fs::create_dir(&ak).unwrap();
+        std::fs::create_dir(&ti).unwrap();
+        {
+            let ready = configure_capture_adc(&mut capture, || adc::detect_in(root.path()));
+            tokio::pin!(ready);
+            let timeout = Duration::from_secs(3);
+            assert!(tokio::time::timeout(timeout, &mut ready).await.is_err());
+            symlink("ak5704", ak.join("driver")).unwrap();
+            symlink("tlv320adcx140-codec", ti.join("driver")).unwrap();
+            assert!(tokio::time::timeout(timeout, &mut ready).await.is_err());
+            std::fs::remove_file(ti.join("driver")).unwrap();
+            tokio::time::timeout(timeout, ready).await.unwrap();
+        }
+        assert!(capture.ak5704);
+        assert_eq!(capture.format.mic_lanes, [1, 2, 3]);
+        assert_eq!(
+            capture.raw_fallback.as_ref().unwrap().format.mic_lanes,
+            [1, 2, 3]
+        );
+
+        // A TI-only binding should be usable immediately with the original lanes.
+        std::fs::remove_file(ak.join("driver")).unwrap();
+        symlink("tlv320adcx140-codec", ti.join("driver")).unwrap();
+        let now = tokio::time::Instant::now();
+        configure_capture_adc(&mut capture, || adc::detect_in(root.path())).await;
+        assert_eq!(now, tokio::time::Instant::now());
+        assert!(!capture.ak5704);
+        assert_eq!(capture.format.mic_lanes, [0, 1, 2]);
+        assert_eq!(capture.raw_fallback.unwrap().format.mic_lanes, [0, 1, 2]);
     }
 
     #[test]
