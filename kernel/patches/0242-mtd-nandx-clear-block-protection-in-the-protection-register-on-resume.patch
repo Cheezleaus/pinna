@@ -22,16 +22,21 @@ Stop reset on a failed command or trigger and propagate the parent
 reset result before polling. Do not use a failed status transfer as a
 busy, protection, ECC or program/erase flag. Keep reset errors out of
 device ID detection as well as the resume path.
+
+Check SET FEATURE mode, command and address setup and propagate parent
+resume failures. Discard the staged command length after a failed MAC
+read so a subsequent command starts at offset zero.
 ---
- drivers/mtd/nandx/core/nand/nand_spi.c   |  84 ++++++++++----
- drivers/mtd/nandx/core/nand_base.c       |  44 ++++++--
+ drivers/mtd/nandx/core/nand/nand_spi.c   |  88 +++++++++++----
+ drivers/mtd/nandx/core/nand_base.c       |  52 ++++++---
  drivers/mtd/nandx/core/nand_chip.c       |   8 ++
  drivers/mtd/nandx/core/nand_device.c     |  22 +++-
+ drivers/mtd/nandx/core/nfi/nfi_spi.c     |  15 ++-
  drivers/mtd/nandx/driver/kernel/driver.c | 135 ++++++++++++++---------
- 5 files changed, 208 insertions(+), 85 deletions(-)
+ 6 files changed, 226 insertions(+), 94 deletions(-)
 
 diff --git a/drivers/mtd/nandx/core/nand/nand_spi.c b/drivers/mtd/nandx/core/nand/nand_spi.c
-index fd90619..6db50cb 100644
+index fd90619..f77454d 100644
 --- a/drivers/mtd/nandx/core/nand/nand_spi.c
 +++ b/drivers/mtd/nandx/core/nand/nand_spi.c
 @@ -71,8 +71,11 @@ static int nand_spi_read_status(struct nand_base *nand)
@@ -106,7 +111,7 @@ index fd90619..6db50cb 100644
  
  	return nand_spi_wait_ready(nand, READY_TIMEOUT);
  }
-@@ -248,8 +265,11 @@ static int nand_spi_set_feature(struct nand_base *nand, u8 addr,
+@@ -248,10 +265,15 @@ static int nand_spi_set_feature(struct nand_base *nand, u8 addr,
  {
  	struct nand_spi *spi = base_to_spi(nand);
  	struct nand_base *parent = spi->parent;
@@ -117,9 +122,14 @@ index fd90619..6db50cb 100644
 +	if (ret < 0)
 +		return ret;
  
- 	nand_spi_set_op_mode(nand, SNFI_MAC_MODE);
+-	nand_spi_set_op_mode(nand, SNFI_MAC_MODE);
++	ret = nand_spi_set_op_mode(nand, SNFI_MAC_MODE);
++	if (ret)
++		return ret;
  
-@@ -262,8 +282,11 @@ static int nand_spi_get_feature(struct nand_base *nand, u8 addr,
+ 	return parent->set_feature(nand, addr, param, count);
+ }
+@@ -262,8 +284,11 @@ static int nand_spi_get_feature(struct nand_base *nand, u8 addr,
  {
  	struct nand_spi *spi = base_to_spi(nand);
  	struct nand_base *parent = spi->parent;
@@ -132,7 +142,7 @@ index fd90619..6db50cb 100644
  
  	return parent->get_feature(nand, addr, param, count);
  }
-@@ -475,6 +498,8 @@ read_retry:
+@@ -475,6 +500,8 @@ read_retry:
  
  	if (spi->ondie_ecc) {
  		ret = nand_spi_read_status(nand);
@@ -141,7 +151,7 @@ index fd90619..6db50cb 100644
  		ret &= GENMASK(dev->feature.status.ecc_end_bit,
  			       dev->feature.status.ecc_start_bit);
  		ret >>= dev->feature.status.ecc_start_bit;
-@@ -492,15 +517,26 @@ static int nand_spi_write_enable(struct nand_base *nand)
+@@ -492,15 +519,26 @@ static int nand_spi_write_enable(struct nand_base *nand)
  	struct device_spi *dev = device_to_spi(nand->dev);
  	struct nfi *nfi = nand->nfi;
  	int status;
@@ -172,7 +182,7 @@ index fd90619..6db50cb 100644
  	status &= nand->dev->status->write_protect;
  
  	return !status;
-@@ -699,17 +735,27 @@ int nand_chip_spi_resume(struct nand_chip *chip)
+@@ -699,17 +737,27 @@ int nand_chip_spi_resume(struct nand_chip *chip)
  	struct nfi *nfi = nand->nfi;
  	struct nfi_format format;
  	u8 mask;
@@ -207,7 +217,7 @@ index fd90619..6db50cb 100644
  	format.page_size = nand->dev->page_size;
  	format.spare_size = nand->dev->spare_size;
 diff --git a/drivers/mtd/nandx/core/nand_base.c b/drivers/mtd/nandx/core/nand_base.c
-index 68c7035..8ba5ad4 100644
+index 68c7035..03466a9 100644
 --- a/drivers/mtd/nandx/core/nand_base.c
 +++ b/drivers/mtd/nandx/core/nand_base.c
 @@ -23,10 +23,17 @@ static int nand_base_reset(struct nand_base *nand)
@@ -232,28 +242,34 @@ index 68c7035..8ba5ad4 100644
  
  	return nfi->wait_ready(nfi, NAND_WAIT_BUSY, dev->array_timing->tRST);
  }
-@@ -65,12 +72,18 @@ static int nand_base_set_feature(struct nand_base *nand, u8 addr,
+@@ -65,12 +72,22 @@ static int nand_base_set_feature(struct nand_base *nand, u8 addr,
  {
  	struct nfi *nfi = nand->nfi;
  	struct nand_device *dev = nand->dev;
 +	int ret;
-+
+ 
+-	nfi->reset(nfi);
+-	nfi->send_cmd(nfi, dev->cmds->set_feature);
+-	nfi->send_addr(nfi, addr, 0, 1, 0);
 +	ret = nfi->reset(nfi);
 +	if (ret)
 +		return ret;
  
--	nfi->reset(nfi);
- 	nfi->send_cmd(nfi, dev->cmds->set_feature);
- 	nfi->send_addr(nfi, addr, 0, 1, 0);
- 
 -	nfi->write_bytes(nfi, param, count);
++	ret = nfi->send_cmd(nfi, dev->cmds->set_feature);
++	if (ret)
++		return ret;
++	ret = nfi->send_addr(nfi, addr, 0, 1, 0);
++	if (ret)
++		return ret;
++
 +	ret = nfi->write_bytes(nfi, param, count);
 +	if (ret)
 +		return ret;
  
  	return nfi->wait_ready(nfi, NAND_WAIT_BUSY,
  			       dev->array_timing->tFEAT);
-@@ -82,11 +95,20 @@ static int nand_base_get_feature(struct nand_base *nand, u8 addr,
+@@ -82,11 +99,20 @@ static int nand_base_get_feature(struct nand_base *nand, u8 addr,
  {
  	struct nfi *nfi = nand->nfi;
  	struct nand_device *dev = nand->dev;
@@ -382,6 +398,43 @@ index 996105e..026a0ed 100644
  
  	target_num += 1;
  	pr_debug("chip has target device num: %d\n", target_num);
+diff --git a/drivers/mtd/nandx/core/nfi/nfi_spi.c b/drivers/mtd/nandx/core/nfi/nfi_spi.c
+index c018d61..272e6f9 100644
+--- a/drivers/mtd/nandx/core/nfi/nfi_spi.c
++++ b/drivers/mtd/nandx/core/nfi/nfi_spi.c
+@@ -503,14 +503,13 @@ static int snfi_read_bytes(struct nfi *nfi, u8 *data, int count)
+ 	writel(count, regs + SNF_MAC_INL);
+ 
+ 	ret = snfi_mac_op(nb);
+-	if (ret)
+-		return ret;
+-
+-	snfi_read_mac(nfi_spi, data, count);
++	if (!ret)
++		snfi_read_mac(nfi_spi, data, count);
+ 
++	/* Do not prepend this command to the next transfer on timeout. */
+ 	nfi_spi->tx_count = 0;
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int snfi_write_bytes(struct nfi *nfi, u8 *data, int count)
+@@ -830,8 +829,12 @@ static int snfi_resume(struct nfi *nfi)
+ 	struct nfi_base *nb = nfi_to_base(nfi);
+ 	struct nfi_spi *nfi_spi = base_to_snfi(nb);
+ 	void *regs = nb->res.nfi_regs;
++	int ret;
++
++	ret = nfi_spi->parent->nfi.resume(nfi);
++	if (ret)
++		return ret;
+ 
+-	nfi_spi->parent->nfi.resume(nfi);
+ 	writel(nfi_spi->snf_conf, regs + SNF_SNF_CNFG);
+ 	writel(nfi_spi->misc_ctl, regs + SNF_MISC_CTL);
+ 
 diff --git a/drivers/mtd/nandx/driver/kernel/driver.c b/drivers/mtd/nandx/driver/kernel/driver.c
 index 153ff72..fa6c814 100644
 --- a/drivers/mtd/nandx/driver/kernel/driver.c

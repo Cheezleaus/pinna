@@ -76,7 +76,6 @@ static struct nand_spi spi_state;
 #define READY_TIMEOUT 4
 static u64 tick;
 static u64 get_current_time_us(void) { return tick++; }
-static int nand_spi_set_op_mode(struct nand_base *n, u8 mode) { return 0; }
 #define device_to_spi(d) ((struct device_spi *)(d))
 
 static u8 reg[256];
@@ -88,7 +87,39 @@ static int triggers, reset_waits, polls, fail_poll, busy_polls;
 static int poll_error = -EIO;
 static int cmd, address, set_commands;
 static bool fail_set_reset, after_wren, checked_wren;
-static int restore(struct nfi *n) { return 0; }
+static int set_addresses, resume_error, mac_error;
+static bool fail_set_mode, fail_set_cmd, fail_set_addr;
+static int nand_spi_set_op_mode(struct nand_base *n, u8 mode)
+{
+    if (fail_set_mode && checked_wren) {
+        fail_set_mode = false;
+        return -EINVAL;
+    }
+    return 0;
+}
+
+/* Exercise the real SNFI resume and MAC read cleanup with fake MMIO. */
+enum { SNF_SNF_CNFG, SNF_MISC_CTL, SNF_MAC_OUTL, SNF_MAC_INL };
+static u8 mmio[4];
+#define writel(value, addr) (*(u8 *)(addr) = (value))
+struct nfi_base { struct nfi nfi; struct { void *nfi_regs; } res; };
+struct nfi_spi { struct nfi_base *parent; unsigned tx_count, snf_conf, misc_ctl; };
+static int restore(struct nfi *n)
+{
+    after_wren = checked_wren = false;
+    return resume_error;
+}
+static struct nfi_base controller = { .nfi.resume = restore, .res.nfi_regs = mmio };
+static struct nfi_spi snfi = { &controller, 0, 1, 2 };
+#define nfi_to_base(n) (&controller)
+static struct nfi_spi *base_to_snfi(struct nfi_base *nb) { return &snfi; }
+static int snfi_mac_op(struct nfi_base *nb) { return mac_error; }
+static void snfi_read_mac(struct nfi_spi *spi, u8 *data, int count)
+{
+    assert(spi->tx_count == 2 && count == 1);
+    *data = 0x5a;
+}
+
 static int reset_nfi(struct nfi *n)
 {
     if (fail_set_reset && checked_wren) {
@@ -100,12 +131,20 @@ static int reset_nfi(struct nfi *n)
 static int command(struct nfi *n, short op)
 {
     cmd = op;
-    if (op == SET)
+    if (op == SET) {
         set_commands++;
+        if (fail_set_cmd)
+            return -EIO;
+    }
     return cmd_error;
 }
 static int send_addr(struct nfi *n, int addr, int a, int b, int c)
 {
+    if (cmd == SET) {
+        set_addresses++;
+        if (fail_set_addr)
+            return -ERANGE;
+    }
     address = addr;
     return 0;
 }
@@ -249,7 +288,7 @@ int main(void)
         .dev = { .id = 0x23baef, .id_len = 3 }, /* W25N04KW */
         .feature = { {0xa0, 2, 6}, {0xb0, 4}, {STATUS} }
     };
-    struct nfi nfi = { restore, set_format, reset_nfi, command, send_addr,
+    struct nfi nfi = { snfi_resume, set_format, reset_nfi, command, send_addr,
                        trigger, read_bytes, write_bytes, wait_ready };
     struct nand_base parent = {
         .reset = nand_base_reset, .get_feature = nand_base_get_feature,
@@ -280,6 +319,22 @@ int main(void)
     spi_state.parent = &parent;
     chip.nand = &nand;
     mtd.dev.parent = &device;
+
+    /* A timed-out GET must not copy data or prefix the next command. */
+    u8 value = 0xa5;
+    snfi.tx_count = 2;
+    mac_error = -ETIMEDOUT;
+    CHECK(snfi_read_bytes(&nfi, &value, 1) == -ETIMEDOUT);
+    CHECK(!snfi.tx_count && value == 0xa5);
+    snfi.tx_count += 2;
+    mac_error = 0;
+    CHECK(!snfi_read_bytes(&nfi, &value, 1));
+    CHECK(!snfi.tx_count && value == 0x5a && mmio[SNF_MAC_OUTL] == 2);
+
+    resume_error = -EIO;
+    FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -EIO);
+    CHECK(!mmio[SNF_SNF_CNFG] && !mmio[SNF_MISC_CTL] && !triggers);
+    resume_error = 0;
 
     /* Stop at the failing reset step, before configuration or MTD I/O. */
     trigger_error = -ETIMEDOUT;
@@ -317,10 +372,25 @@ int main(void)
     FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -EIO);
     CHECK(polls == fail_poll && !writes && !formats);
 
+    /* Inject setup errors only after WREN and its status read. */
+    fail_set_mode = true;
+    FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -EINVAL);
+    CHECK(!fail_set_mode && !set_commands && !writes && !waits && !formats);
+
     /* Fail the reset after WREN status succeeds, just before SET FEATURE. */
     fail_set_reset = true;
     FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -ETIMEDOUT);
     CHECK(!fail_set_reset && !set_commands && !writes && !waits && !formats);
+
+    fail_set_cmd = true;
+    FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -EIO);
+    CHECK(set_commands == 1 && !set_addresses && !writes && !waits && !formats);
+    fail_set_cmd = false;
+    fail_set_addr = true;
+    FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -ERANGE);
+    CHECK(set_commands == 2 && set_addresses == 1 && !writes && !waits && !formats);
+    CHECK(reg[0xa0] == 0x7c);
+    fail_set_addr = false;
 
     /* A failed feature transfer must reach MTD without waiting or formatting. */
     reg[0xa0] = 0x7c;
@@ -448,7 +518,10 @@ def main():
         pos = text.index(signature)
         return text[pos:text.index("\n}", pos) + 2] + "\n"
 
-    transfer = function(base, "static int nand_base_reset(")
+    snfi = (core / "nfi/nfi_spi.c").read_text()
+    transfer = function(snfi, "static int snfi_resume(")
+    transfer += function(snfi, "static int snfi_read_bytes(")
+    transfer += function(base, "static int nand_base_reset(")
     transfer += function(base, "static int nand_base_get_feature(")
     transfer += function(base, "static int nand_base_set_feature(")
     transfer += function(source, "static int nand_spi_read_status(")
