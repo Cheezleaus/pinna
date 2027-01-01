@@ -282,13 +282,16 @@ fn raw_lanes_format(board: &Board, adc: Option<CaptureAdc>) -> CaptureFormat {
 }
 
 /// `card` is the board's sound card id ([`pinna_hal::board::Audio`]).
-fn audio_backend(spec: &str, card: &str) -> Option<Backend> {
+fn audio_backend(spec: &str, card: &str, soc: Soc) -> Option<Backend> {
     match spec {
         "none" => None,
         "echodot" => Some(Backend::EchoDot),
         "echodot-pipewire" => Some(Backend::EchoDotPipeWire),
         "pipewire" => Some(Backend::PipeWire),
         s if s.starts_with("wav:") => Some(Backend::WavFile(PathBuf::from(&s[4..]))),
+        // The MT8519 graph owns the PCM. The card and socket may both
+        // appear after startup, so do not race PipeWire by opening ALSA.
+        "auto" if soc == Soc::Mt8519 => Some(Backend::EchoDotPipeWire),
         _ => {
             let cards = std::fs::read_to_string("/proc/asound/cards").unwrap_or_default();
             if cards.contains(card) {
@@ -947,7 +950,7 @@ async fn main() -> Result<()> {
     // pinnad here is failed at the next start (the loading mark), never
     // again: there is no crash loop.
     let backend = if drivers {
-        audio_backend(&cfg.audio.backend, hw.audio.card)
+        audio_backend(&cfg.audio.backend, hw.audio.card, hw.soc)
     } else {
         None
     };
@@ -1644,6 +1647,32 @@ mod tests {
     }
 
     #[test]
+    fn mt8519_auto_selects_pipewire_without_a_card_or_socket() {
+        assert_eq!(
+            audio_backend("auto", "nonexistent-card", Soc::Mt8519),
+            Some(Backend::EchoDotPipeWire)
+        );
+    }
+
+    #[test]
+    fn explicit_audio_backend_overrides_platform_defaults() {
+        for soc in [Soc::Mt8163, Soc::Mt8519] {
+            for (spec, expected) in [
+                ("none", None),
+                ("echodot", Some(Backend::EchoDot)),
+                ("echodot-pipewire", Some(Backend::EchoDotPipeWire)),
+                ("pipewire", Some(Backend::PipeWire)),
+                (
+                    "wav:test.wav",
+                    Some(Backend::WavFile(PathBuf::from("test.wav"))),
+                ),
+            ] {
+                assert_eq!(audio_backend(spec, "nonexistent-card", soc), expected);
+            }
+        }
+    }
+
+    #[test]
     fn finds_a_group_id_by_name() {
         let groups = "root:x:0:\naudio:x:29:pulse\npinna-stream:x:996:shairport-sync\n";
         assert_eq!(gid_in(groups, "pinna-stream"), Some(996));
@@ -1726,10 +1755,12 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let board = Model::EchoDot5.board();
-        let mut capture = CaptureConfig::new(Backend::EchoDotPipeWire);
+        let backend = audio_backend("auto", "nonexistent-card", board.soc).unwrap();
+        let target = backend.pw_raw_target().unwrap();
+        let mut capture = CaptureConfig::new(backend);
         capture.format = capture_format(board, None).unwrap();
         capture.raw_fallback = Some(pinna_audio::capture::RawFallback {
-            target: "dot_mics".into(),
+            target: target.into(),
             format: raw_lanes_format(board, None),
             after: Duration::from_secs(1),
             retry_after: Duration::from_secs(60),
@@ -1743,6 +1774,9 @@ mod tests {
             tokio::pin!(ready);
             let timeout = Duration::from_secs(3);
             assert!(tokio::time::timeout(timeout, &mut ready).await.is_err());
+            symlink("unknown", ak.join("driver")).unwrap();
+            assert!(tokio::time::timeout(timeout, &mut ready).await.is_err());
+            std::fs::remove_file(ak.join("driver")).unwrap();
             symlink("ak5704", ak.join("driver")).unwrap();
             symlink("tlv320adcx140-codec", ti.join("driver")).unwrap();
             assert!(tokio::time::timeout(timeout, &mut ready).await.is_err());
@@ -1756,9 +1790,24 @@ mod tests {
             [1, 2, 3]
         );
 
-        // A TI-only binding should be usable immediately with the original lanes.
+        // The same wait must also recover a late TI binding.
         std::fs::remove_file(ak.join("driver")).unwrap();
-        symlink("tlv320adcx140-codec", ti.join("driver")).unwrap();
+        {
+            let ready = configure_capture_adc(&mut capture, || adc::detect_in(root.path()));
+            tokio::pin!(ready);
+            let timeout = Duration::from_secs(3);
+            assert!(tokio::time::timeout(timeout, &mut ready).await.is_err());
+            symlink("tlv320adcx140-codec", ti.join("driver")).unwrap();
+            tokio::time::timeout(timeout, ready).await.unwrap();
+        }
+        assert!(!capture.ak5704);
+        assert_eq!(capture.format.mic_lanes, [0, 1, 2]);
+        assert_eq!(
+            capture.raw_fallback.as_ref().unwrap().format.mic_lanes,
+            [0, 1, 2]
+        );
+
+        // An already bound TI converter should not incur a polling delay.
         let now = tokio::time::Instant::now();
         configure_capture_adc(&mut capture, || adc::detect_in(root.path())).await;
         assert_eq!(now, tokio::time::Instant::now());
