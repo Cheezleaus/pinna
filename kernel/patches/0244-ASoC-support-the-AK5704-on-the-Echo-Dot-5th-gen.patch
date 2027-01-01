@@ -15,10 +15,10 @@ channels at 96 kHz after enabling the ADC paths and MCLK PLL.
 ---
  sound/soc/codecs/Kconfig              |    7 +
  sound/soc/codecs/Makefile             |    2 +
- sound/soc/codecs/ak5704.c             | 2460 +++++++++++++++++++++++++
+ sound/soc/codecs/ak5704.c             | 2469 +++++++++++++++++++++++++
  sound/soc/codecs/ak5704.h             |  129 ++
  sound/soc/mediatek/mt8519/mendocino.c |   11 +-
- 5 files changed, 2605 insertions(+), 4 deletions(-)
+ 5 files changed, 2614 insertions(+), 4 deletions(-)
  create mode 100644 sound/soc/codecs/ak5704.c
  create mode 100644 sound/soc/codecs/ak5704.h
 
@@ -62,10 +62,10 @@ index 8cbf63a..69d30c1 100644
  obj-$(CONFIG_SND_SOC_ARIZONA)	+= snd-soc-arizona.o
 diff --git a/sound/soc/codecs/ak5704.c b/sound/soc/codecs/ak5704.c
 new file mode 100644
-index 0000000..c019fc0
+index 0000000..27ddf2e
 --- /dev/null
 +++ b/sound/soc/codecs/ak5704.c
-@@ -0,0 +1,2460 @@
+@@ -0,0 +1,2469 @@
 +/*
 + * ak5704.c  --  audio driver for ak5704
 + *
@@ -1809,6 +1809,7 @@ index 0000000..c019fc0
 +	int pldRefFreq;
 +	int rest;
 +	int pls, plm, pld;
++	int ret;
 +
 +	if (ak5704->pllMode == 1) {		//BICK_PLL (Slave)
 +		pls = 1;
@@ -1899,51 +1900,55 @@ index 0000000..c019fc0
 +	akdbgprt("\t[ak5704] %s pllInFreq=%dHz, pldRefFreq=%dHz\n", __FUNCTION__, pllInFreq, pldRefFreq);
 +	akdbgprt("\t[ak5704] %s PLD bit=%XH, PLM bit=%XH\n", __FUNCTION__, pld, plm);
 +
-+	//PLD15-0
-+	snd_soc_component_update_bits(component, AK5704_0A_PLL_REF_CLK_DIVIDER_1, 0xFF, ((pld & 0xFF00) >> 8));
-+	//snd_soc_update_bits(component, AK5704_0B_PLL_REF_CLK_DIVIDER_2, 0xFF, ((pld & 0x00FF) >> 0));
-+
-+	//PLM15-0
-+	snd_soc_component_update_bits(component, AK5704_0C_PLL_FB_CLK_DIVIDER_1, 0xFF, ((plm & 0xFF00) >> 8));
-+	//snd_soc_update_bits(component, AK5704_0D_PLL_FB_CLK_DIVIDER_2, 0xFF, ((plm & 0x00FF) >> 0));
-+
-+	//hardcode
-+	// TODO: DEE-215246
-+	if (pls) {
-+		snd_soc_component_update_bits(component, AK5704_0B_PLL_REF_CLK_DIVIDER_2, 0xFF, 0x13);
-+		snd_soc_component_update_bits(component, AK5704_0D_PLL_FB_CLK_DIVIDER_2, 0xFF, 0x63);
-+	} else {
-+		//check for 12288000
-+		if (pllInFreq == mcktab[1]) {
-+			snd_soc_component_update_bits(component, AK5704_0B_PLL_REF_CLK_DIVIDER_2, 0xFF, 0x13);
-+		} else {
-+			snd_soc_component_update_bits(component, AK5704_0B_PLL_REF_CLK_DIVIDER_2, 0xFF, 0x27);
-+		}
-+		snd_soc_component_update_bits(component, AK5704_0C_PLL_FB_CLK_DIVIDER_1, 0xFF, 0);
-+		snd_soc_component_update_bits(component, AK5704_0D_PLL_FB_CLK_DIVIDER_2, 0xFF, 0x63);
++	/* Keep the vendor divider values and programming order. */
++	ret = snd_soc_component_update_bits(component, AK5704_0A_PLL_REF_CLK_DIVIDER_1,
++					    0xff, (pld >> 8) & 0xff);
++	if (ret < 0)
++		return ret;
++	ret = snd_soc_component_update_bits(component, AK5704_0C_PLL_FB_CLK_DIVIDER_1,
++					    0xff, (plm >> 8) & 0xff);
++	if (ret < 0)
++		return ret;
++	ret = snd_soc_component_update_bits(component, AK5704_0B_PLL_REF_CLK_DIVIDER_2,
++					    0xff, (pls || pllInFreq == mcktab[1]) ? 0x13 : 0x27);
++	if (ret < 0)
++		return ret;
++	if (!pls) {
++		ret = snd_soc_component_update_bits(component, AK5704_0C_PLL_FB_CLK_DIVIDER_1,
++						    0xff, 0);
++		if (ret < 0)
++			return ret;
 +	}
++	ret = snd_soc_component_update_bits(component, AK5704_0D_PLL_FB_CLK_DIVIDER_2,
++					    0xff, 0x63);
++	if (ret < 0)
++		return ret;
++	ret = snd_soc_component_update_bits(component, AK5704_09_PLL_CLK_SOURCE_SELECT,
++					    0x02, pls << 1);
++	if (ret < 0)
++		return ret;
 +
-+	pls <<= 1;
-+
-+	akdbgprt("\t[ak5704] pls 1 = %d \n", pls);
-+
-+	snd_soc_component_update_bits(component, AK5704_09_PLL_CLK_SOURCE_SELECT, 0x02, pls);
-+        // Power on mics
-+	snd_soc_component_update_bits(component, AK5704_01_POWER_MANAGEMENT_1,
-+		AK5704_MIC_POWER_ALL_MASK, AK5704_MIC_POWER_ALL_MASK);
-+	snd_soc_component_update_bits(component, AK5704_02_POWER_MANAGEMENT_2,
-+		AK5704_MIC_POWER_ALL_MASK, AK5704_MIC_POWER_ALL_MASK);
-+	// power on programmable filters, set output signal select to filter output
-+	snd_soc_component_update_bits(component, AK5704_03_POWER_MANAGEMENT_3,
-+				AK5704_MIC_POWER_ALL_MASK,
-+				AK5704_MIC_POWER_ALL_MASK);
-+	if (ak5704->pllMode > 0) {
-+		msleep(5);
-+		snd_soc_component_update_bits(component, AK5704_01_POWER_MANAGEMENT_1, 0x40, 0x40);
-+		msleep(3);
-+	}
++	/* Power the microphones and programmable filters before enabling PLL. */
++	ret = snd_soc_component_update_bits(component, AK5704_01_POWER_MANAGEMENT_1,
++					    AK5704_MIC_POWER_ALL_MASK, AK5704_MIC_POWER_ALL_MASK);
++	if (ret < 0)
++		return ret;
++	ret = snd_soc_component_update_bits(component, AK5704_02_POWER_MANAGEMENT_2,
++					    AK5704_MIC_POWER_ALL_MASK, AK5704_MIC_POWER_ALL_MASK);
++	if (ret < 0)
++		return ret;
++	ret = snd_soc_component_update_bits(component, AK5704_03_POWER_MANAGEMENT_3,
++					    AK5704_MIC_POWER_ALL_MASK, AK5704_MIC_POWER_ALL_MASK);
++	if (ret < 0)
++		return ret;
++	msleep(5);
++	ret = snd_soc_component_update_bits(component, AK5704_01_POWER_MANAGEMENT_1,
++					    0x40, 0x40);
++	if (ret < 0)
++		return ret;
++	msleep(3);
 +	return 0;
-+};
++}
 +
 +static int ak5704_set_mode(struct snd_soc_component *component)
 +{
@@ -2039,12 +2044,16 @@ index 0000000..c019fc0
 +		return -EINVAL;
 +	}
 +
-+	snd_soc_component_update_bits(component, AK5704_08_CLOCK_MODE_SELECT, 0x0F, fsBits);
-+	ak5704_set_pllblock(component, ak5704->fs);
++	ret = snd_soc_component_update_bits(component, AK5704_08_CLOCK_MODE_SELECT,
++					    0x0f, fsBits);
++	if (ret < 0)
++		return ret;
 +
-+	ret = ak5704_set_mode(component);
++	ret = ak5704_set_pllblock(component, ak5704->fs);
++	if (ret)
++		return ret;
 +
-+	return ret;
++	return ak5704_set_mode(component);
 +};
 +
 +static int ak5704_set_dai_sysclk(struct snd_soc_dai *dai, int clk_id,
