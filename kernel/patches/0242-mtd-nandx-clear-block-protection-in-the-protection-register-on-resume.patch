@@ -24,11 +24,11 @@ busy, protection, ECC or program/erase flag. Keep reset errors out of
 device ID detection as well as the resume path.
 ---
  drivers/mtd/nandx/core/nand/nand_spi.c   |  84 ++++++++++----
- drivers/mtd/nandx/core/nand_base.c       |  39 +++++--
+ drivers/mtd/nandx/core/nand_base.c       |  44 ++++++--
  drivers/mtd/nandx/core/nand_chip.c       |   8 ++
  drivers/mtd/nandx/core/nand_device.c     |  22 +++-
  drivers/mtd/nandx/driver/kernel/driver.c | 135 ++++++++++++++---------
- 5 files changed, 204 insertions(+), 84 deletions(-)
+ 5 files changed, 208 insertions(+), 85 deletions(-)
 
 diff --git a/drivers/mtd/nandx/core/nand/nand_spi.c b/drivers/mtd/nandx/core/nand/nand_spi.c
 index fd90619..6db50cb 100644
@@ -207,7 +207,7 @@ index fd90619..6db50cb 100644
  	format.page_size = nand->dev->page_size;
  	format.spare_size = nand->dev->spare_size;
 diff --git a/drivers/mtd/nandx/core/nand_base.c b/drivers/mtd/nandx/core/nand_base.c
-index 68c7035..ccdf1bc 100644
+index 68c7035..8ba5ad4 100644
 --- a/drivers/mtd/nandx/core/nand_base.c
 +++ b/drivers/mtd/nandx/core/nand_base.c
 @@ -23,10 +23,17 @@ static int nand_base_reset(struct nand_base *nand)
@@ -232,13 +232,17 @@ index 68c7035..ccdf1bc 100644
  
  	return nfi->wait_ready(nfi, NAND_WAIT_BUSY, dev->array_timing->tRST);
  }
-@@ -65,12 +72,15 @@ static int nand_base_set_feature(struct nand_base *nand, u8 addr,
+@@ -65,12 +72,18 @@ static int nand_base_set_feature(struct nand_base *nand, u8 addr,
  {
  	struct nfi *nfi = nand->nfi;
  	struct nand_device *dev = nand->dev;
 +	int ret;
++
++	ret = nfi->reset(nfi);
++	if (ret)
++		return ret;
  
- 	nfi->reset(nfi);
+-	nfi->reset(nfi);
  	nfi->send_cmd(nfi, dev->cmds->set_feature);
  	nfi->send_addr(nfi, addr, 0, 1, 0);
  
@@ -249,7 +253,7 @@ index 68c7035..ccdf1bc 100644
  
  	return nfi->wait_ready(nfi, NAND_WAIT_BUSY,
  			       dev->array_timing->tFEAT);
-@@ -82,11 +92,20 @@ static int nand_base_get_feature(struct nand_base *nand, u8 addr,
+@@ -82,11 +95,20 @@ static int nand_base_get_feature(struct nand_base *nand, u8 addr,
  {
  	struct nfi *nfi = nand->nfi;
  	struct nand_device *dev = nand->dev;

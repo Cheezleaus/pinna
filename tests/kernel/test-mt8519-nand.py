@@ -86,10 +86,24 @@ static int waits, formats, format_error, wait_error;
 static int reset_error, cmd_error, trigger_error, reset_wait_error;
 static int triggers, reset_waits, polls, fail_poll, busy_polls;
 static int poll_error = -EIO;
-static int cmd, address;
+static int cmd, address, set_commands;
+static bool fail_set_reset, after_wren, checked_wren;
 static int restore(struct nfi *n) { return 0; }
-static int reset_nfi(struct nfi *n) { return reset_error; }
-static int command(struct nfi *n, short op) { cmd = op; return cmd_error; }
+static int reset_nfi(struct nfi *n)
+{
+    if (fail_set_reset && checked_wren) {
+        fail_set_reset = false;
+        return -ETIMEDOUT;
+    }
+    return reset_error;
+}
+static int command(struct nfi *n, short op)
+{
+    cmd = op;
+    if (op == SET)
+        set_commands++;
+    return cmd_error;
+}
 static int send_addr(struct nfi *n, int addr, int a, int b, int c)
 {
     address = addr;
@@ -97,6 +111,8 @@ static int send_addr(struct nfi *n, int addr, int a, int b, int c)
 }
 static int trigger(struct nfi *n)
 {
+    after_wren = cmd == WREN;
+    checked_wren = false;
     triggers++;
     return trigger_error;
 }
@@ -109,6 +125,7 @@ static int read_bytes(struct nfi *n, u8 *val, int count)
             *val = 0;
             return poll_error;
         }
+        checked_wren = after_wren;
         *val = reg[STATUS] | (polls <= busy_polls ? BIT(0) : 0);
         return 0;
     }
@@ -299,6 +316,11 @@ int main(void)
     fail_poll = polls + 2;
     FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -EIO);
     CHECK(polls == fail_poll && !writes && !formats);
+
+    /* Fail the reset after WREN status succeeds, just before SET FEATURE. */
+    fail_set_reset = true;
+    FAILED(nand_write(&mtd, 0, sizeof(buf), &len, buf), -ETIMEDOUT);
+    CHECK(!fail_set_reset && !set_commands && !writes && !waits && !formats);
 
     /* A failed feature transfer must reach MTD without waiting or formatting. */
     reg[0xa0] = 0x7c;
